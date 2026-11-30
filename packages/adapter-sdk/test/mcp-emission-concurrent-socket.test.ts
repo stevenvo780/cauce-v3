@@ -234,6 +234,19 @@ test("legacy global scope cannot attach a manual shim to the remaining headless 
   } finally { await f.close(); }
 });
 
+test("a harness that scrubs its MCP environment deposits into its own turn, never the unique legacy one", async () => {
+  const f = await socketFixture();
+  try {
+    const human = f.begin("A", "000000000921"); const legacy = f.begin("legacy", "000000000922");
+    const endpoint = await f.runtime.endpointFor(human.turn);
+    const child = f.child("A", endpoint, undefined, true);
+    await f.ready("A"); await f.go("A");
+    assert.deepEqual(JSON.parse((await child).stdout), { isError: false });
+    assert.equal(human.turn.output?.reply, "own-A");
+    assert.equal(legacy.turn.output, undefined);
+  } finally { await f.close(); }
+});
+
 test("a unique unbound legacy turn still accepts its manual MCP child", async () => {
   const f = await socketFixture();
   try {

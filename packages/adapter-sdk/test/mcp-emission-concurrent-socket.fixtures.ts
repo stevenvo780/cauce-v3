@@ -23,7 +23,7 @@ try{input=JSON.parse(stdin);}catch{
 const client=new Client({name:'own-dummy-'+input.label,version:'1.0.0'});
 const endpoint=process.env.CAUCE_EMISSION_SOCKET_PATH;
 const transport=new StdioClientTransport({command:process.execPath,args:[${JSON.stringify(fileURLToPath(new URL("../src/bin/cauce-mcp.js", import.meta.url)))},input.socket],stderr:'pipe',
- ...(endpoint===undefined?{}:{env:{CAUCE_EMISSION_SOCKET_PATH:endpoint}})});
+ ...(endpoint===undefined||input.scrub===true?{}:{env:{CAUCE_EMISSION_SOCKET_PATH:endpoint}})});
 process.once('SIGTERM',()=>{void client.close().then(()=>{process.exit(0);});});
 try{
  await client.connect(transport);
@@ -55,12 +55,12 @@ export async function socketFixture(gateway: EmissionGateway = async () => ({ ok
       turn.activate();
       return { turn, controller, delivery };
     },
-    child: (label: string, endpoint?: string, signal?: AbortSignal) => {
+    child: (label: string, endpoint?: string, signal?: AbortSignal, scrub = false) => {
       const stop = new AbortController(); controllers.push(stop);
       signal?.addEventListener("abort", () => { stop.abort(); }, { once: true });
       if (signal?.aborted === true) stop.abort();
       const input = { label, reply: `own-${label}`, socket: runtime.socketPath,
-        ready: join(directory, `${label}.ready`), go: join(directory, `${label}.go`) };
+        ready: join(directory, `${label}.ready`), go: join(directory, `${label}.go`), scrub };
       const running = runner.run({ command: process.execPath, args: ["--input-type=module", "-e", CHILD],
         harness: "fake", stdin: JSON.stringify(input), timeoutMs: 15_000, signal: stop.signal,
         ...(endpoint === undefined ? {} : { emissionSocketPath: endpoint }) });
