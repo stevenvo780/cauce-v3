@@ -159,6 +159,7 @@ class ReplacementCredentialRollbackTest(unittest.TestCase):
 
 class ReplacementPhysicalRollbackTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(rollback, 'restoration_inputs'))
         self.agent = {'tenant_id': 'Tenant', 'alias': 'agent', 'runtime_key': 'runtime', 'host_id': 'host',
                       'runtime_mode': 'container', 'container_name': 'original', 'enabled': True, 'lifecycle_state': 'ready'}
         self.context = {'operation_id': '72000000-0000-4000-8000-000000000002', 'previous_agents': [self.agent],
@@ -381,6 +382,7 @@ class InPlaceRecreationRollbackTest(unittest.TestCase):
     IMAGE = 'sha256:' + '1' * 64
 
     def setUp(self):
+        self.enterContext(mock.patch.object(rollback, 'restoration_inputs'))
         import fleet_executor_replacement as replacement
         self.replacement = replacement
         self.agent = {'tenant_id': 'Tenant', 'alias': 'agent', 'runtime_key': 'runtime', 'host_id': 'host',

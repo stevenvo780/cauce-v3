@@ -26,7 +26,7 @@ class RestoreSourceRebaseTest(unittest.TestCase):
 
     def row(self, alias, **changes):
         return {**self.agent(alias), 'runtime_key': alias, 'primary_room_id': 'grp.steven', 'lifecycle_state': 'ready',
-                **changes}
+                'model_id': 'fixture-v1', **changes}
 
     def fleet(self, *rows):
         return self.source(agents=list(rows), memberships=[self.membership(row['alias']) for row in rows])
@@ -70,6 +70,53 @@ class RestoreSourceRebaseTest(unittest.TestCase):
         # A replay finds its own generation applied and neither rebases again nor republishes anything else.
         self.assertEqual(restore(), receipt)
         self.assertEqual(len(executor.journal['replacement_compensation']['rebased_applied']), 1)
+
+    def test_restores_an_admitted_runtime_that_still_matches_this_operations_generation(self):
+        expected = self.publish(self.fleet(self.row('hades')))
+        admitted = self.row('hades', model_id='own-admission')
+        published = self.publish(self.fleet(admitted))
+        self.publish(self.fleet(admitted, self.row('kant')))
+        executor, restore = self.restore(self.fleet({**admitted, 'enabled': False, 'lifecycle_state': 'failed'}), expected)
+        executor.journal['admission_pending_generation'] = published
+
+        receipt = restore()
+
+        inventory = json.loads((self.state / 'generations' / receipt['generation'] / 'flota.json').read_bytes())
+        self.assertEqual(inventory['fleet']['hades']['modelId'], 'fixture-v1')
+        self.assertIn('kant', inventory['fleet'])
+        self.assertEqual(receipt, self.load_applied(self.state))
+
+    def test_refuses_a_later_admission_for_the_same_runtime_without_writing(self):
+        expected = self.publish(self.fleet(self.row('hades')))
+        admitted = self.row('hades', model_id='own-admission')
+        published = self.publish(self.fleet(admitted))
+        self.publish(self.fleet(self.row('hades', model_id='foreign-admission'), self.row('kant')))
+        executor, restore = self.restore(self.fleet({**admitted, 'enabled': False, 'lifecycle_state': 'failed'}), expected)
+        executor.journal['admission'] = {'generation': published}
+        pointers = [self.state / f'{kind}-fleet.json' for kind in ('applied', 'desired')]
+        before = [path.read_bytes() for path in pointers]
+        generations = sorted((self.state / 'generations').iterdir())
+
+        with self.assertRaisesRegex(SafeFailure, 'replacement runtime changed in the applied fleet'):
+            restore()
+
+        self.assertEqual([path.read_bytes() for path in pointers], before)
+        self.assertEqual(sorted((self.state / 'generations').iterdir()), generations)
+        self.assertEqual(executor.saves, 0)
+
+        sealed = {'snapshot_sha256': 'a' * 64, 'previous_agents': [self.row('hades')],
+                  'previous_memberships': [self.membership('hades')]}
+        executor.journal['replacement_compensation']['snapshot_sha256'] = sealed['snapshot_sha256']
+        executor.context['previous_agents'] = sealed['previous_agents']
+        executor.context['request']['parameters']['placement'] = {'container_name': 'destination'}
+        with mock.patch.object(rollback, 'restoration', return_value=True), \
+                mock.patch.object(rollback, 'snapshot', return_value=sealed), \
+                mock.patch.object(rollback, 'recreate_original') as recreate:
+            with self.assertRaisesRegex(SafeFailure, 'replacement runtime changed in the applied fleet'):
+                rollback.compensate(executor)
+        recreate.assert_not_called()
+        self.assertEqual([path.read_bytes() for path in pointers], before)
+        self.assertEqual(executor.saves, 0)
 
     def test_rebases_revision_pinned_snapshot_over_another_agents_admission(self):
         host = {'host_id': 'server2', 'runtime_mode': 'container', 'systemd_user': 'stev'}

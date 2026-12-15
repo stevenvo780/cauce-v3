@@ -187,3 +187,20 @@ def load_desired_fleet(state_directory: pathlib.Path) -> dict[str, Any]:
 
 def load_applied_fleet(state_directory: pathlib.Path) -> dict[str, Any]:
     return load_runtime_fleet(state_directory, "applied")
+
+
+def load_generation_inventory(state_directory: pathlib.Path, generation: str) -> dict[str, Any]:
+    if not isinstance(generation, str) or DIGEST_PATTERN.fullmatch(generation) is None:
+        raise ValueError("invalid fleet generation identity")
+    directory = _destination(external_directory(state_directory), f"generations/{generation}")
+    files = {}
+    for path in directory.rglob("*"):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        name = path.relative_to(directory).as_posix()
+        if ARTIFACT_PATTERN.fullmatch(name) is None or not path.is_file():
+            raise ValueError("invalid stored fleet artifact")
+        files[name] = _destination(directory, name).read_bytes()
+    if not REQUIRED_ARTIFACTS.issubset(files) or _receipt(files)["generation"] != generation:
+        raise ValueError("stored fleet generation digest differs")
+    return json.loads(files["flota.json"])

@@ -11,6 +11,7 @@ from pathlib import Path
 from fleet_executor_policy import SafeFailure, approve_agent
 
 RESTORED_LABEL = 'cauce.fleet.restored_by'
+APPLIED_RUNTIME_CHANGED = 'replacement runtime changed in the applied fleet'
 
 
 def canonical(value) -> str:
@@ -303,13 +304,14 @@ def assert_restored_identity(inventory: dict, row: dict, runtime_key: str) -> No
                 raise ValueError('applied identity belongs to a different runtime')
 
 
-def rebase_restored_runtime(state: Path, applied: dict, source: dict, runtime_key: str) -> dict:
-    from fleet_runtime_materialization import EXPORTER, materialize_artifacts, render_artifacts
+def runtime_rows(inventory: dict, runtime_key: str) -> tuple:
+    return tuple(inventory.get(field, {}).get(runtime_key) for field in RUNTIME_KEYED['flota.json'])
+
+
+def rebase_restored_runtime(state: Path, applied: dict, restored: dict[str, bytes], runtime_key: str) -> dict:
+    from fleet_runtime_materialization import EXPORTER, materialize_artifacts
     files = {name: _artifact_bytes(state, applied['generation'], name, digest)
              for name, digest in applied['files'].items()}
-    restored = render_artifacts(source, {})
-    inventory = json.loads(files['flota.json'])
-    assert_restored_identity(inventory, json.loads(restored['flota.json'])['fleet'][runtime_key], runtime_key)
     for name, maps in RUNTIME_KEYED.items():
         if name not in files:
             continue
@@ -344,33 +346,60 @@ def rebase_restored_runtime(state: Path, applied: dict, source: dict, runtime_ke
     return materialize_artifacts(files, state)
 
 
-def restore_source(executor, value: dict) -> dict:
-    from fleet_runtime_apply import publish_applied
-    from fleet_runtime_materialization import load_applied_fleet
+def restoration_inputs(executor, value: dict) -> tuple[dict, dict[str, bytes] | None, str]:
+    from fleet_runtime_materialization import EXPORTER, load_applied_fleet, load_generation_inventory, render_artifacts
     source = copy.deepcopy(executor.context['snapshot'])
     source.pop('compensation_snapshot', None)
+    for agent in source['agents']:
+        agent.pop('fleet_baseline', None)
     before = value['previous_agents'][0]
     rows = [row for row in source['agents'] if row.get('tenant_id') == before['tenant_id'] and row.get('alias') == before['alias']]
     if len(rows) != 1:
         raise SafeFailure('replacement snapshot missing')
-    for key in rows[0]:
-        if key in before:
-            rows[0][key] = before[key]
-    source['memberships'] = [member for member in source['memberships']
-        if (member['tenant_id'], member['alias']) != (before['tenant_id'], before['alias'])]
-    fields = ('tenant_id', 'alias', 'room_id', 'role', 'enabled')
-    source['memberships'].extend({key: member[key] for key in fields} for member in value['previous_memberships'])
-    for agent in source['agents']:
-        agent.pop('fleet_baseline', None)
     runtime_key = executor.context['request']['parameters']['runtime_key']
     try:
+        operation_inventory = EXPORTER.snapshot_document(source, {})
+        rows[0].update({key: before[key] for key in rows[0].keys() & before.keys()})
+        source['memberships'] = [member for member in source['memberships']
+            if (member['tenant_id'], member['alias']) != (before['tenant_id'], before['alias'])]
+        fields = ('tenant_id', 'alias', 'room_id', 'role', 'enabled')
+        source['memberships'].extend({key: member[key] for key in fields} for member in value['previous_memberships'])
         applied = load_applied_fleet(executor.state)
-        receipt = rebase_restored_runtime(executor.state, applied, source, runtime_key)
+        inventory = _artifact(executor.state, applied['generation'], 'flota.json', applied['snapshotSha256'])
+        restored = render_artifacts(source, {})
+        restored_inventory = json.loads(restored['flota.json'])
+        assert_restored_identity(inventory, restored_inventory['fleet'][runtime_key], runtime_key)
+        applied_rows = runtime_rows(inventory, runtime_key)
+        if applied_rows == runtime_rows(restored_inventory, runtime_key):
+            return applied, None, runtime_key
+        journal = executor.journal
+        owned = (journal.get('admission', {}).get('generation'), journal.get('admission_pending_generation'),
+                 journal.get('generation'))
+        if applied_rows != runtime_rows(operation_inventory, runtime_key) and not any(
+                generation == applied['generation'] or applied_rows == runtime_rows(
+                    load_generation_inventory(executor.state, generation), runtime_key)
+                for generation in dict.fromkeys(owned) if generation is not None):
+            raise SafeFailure(APPLIED_RUNTIME_CHANGED)
+        return applied, restored, runtime_key
+    except SafeFailure:
+        raise
+    except (OSError, KeyError, TypeError, ValueError):
+        raise SafeFailure('replacement original unverified') from None
+
+
+def restore_source(executor, value: dict) -> dict:
+    from fleet_runtime_apply import publish_applied
+    applied, restored, runtime_key = restoration_inputs(executor, value)
+    if restored is None:
+        return applied
+    try:
+        receipt = rebase_restored_runtime(executor.state, applied, restored, runtime_key)
     except (OSError, KeyError, TypeError, ValueError):
         raise SafeFailure('replacement original unverified') from None
     current = applied['generation']
-    permitted = {executor.journal['expected_applied'], executor.journal.get('admission_pending_generation'),
-                 executor.journal.get('admission', {}).get('generation'), receipt['generation']}
+    journal = executor.journal
+    permitted = {journal['expected_applied'], journal.get('admission_pending_generation'),
+                 journal.get('admission', {}).get('generation'), receipt['generation']}
     if current not in permitted:
         rebase = {'from': current, 'to': receipt['generation']}
         history = executor.journal['replacement_compensation'].setdefault('rebased_applied', [])
@@ -472,15 +501,19 @@ def compensate(executor) -> dict | None:
             and not any(name in journal for name in UPDATE_EFFECTS) \
             and not any(journal.get(name) for name in REVOCATION_EFFECTS):
         return None
-    if same_container and 'replacement_compensation' not in journal and not journal.get('attempted') \
-            and not any(name in journal for name in UPDATE_EFFECTS) and not any(journal.get(name) for name in REVOCATION_EFFECTS):
+    value = snapshot(executor.context)
+    late_capture = same_container and 'replacement_compensation' not in journal and not journal.get('attempted') \
+        and not any(name in journal for name in UPDATE_EFFECTS) and not any(journal.get(name) for name in REVOCATION_EFFECTS)
+    if late_capture:
         # The update failed before its first effect, its own capture included: nothing changed but the original may be
         # stopped (hades, 27-oct), so the original is pinned now and restored through the same proof as any other.
+        restoration_inputs(executor, value)
         capture(executor, late=True)
-    value = snapshot(executor.context)
     entry = executor.journal.get('replacement_compensation')
     if not isinstance(entry, dict) or entry.get('snapshot_sha256') != value['snapshot_sha256']:
         raise SafeFailure('replacement authority unverified')
+    if not late_capture:
+        restoration_inputs(executor, value)
     restarting = entry.get('original_restart_attempted') is True
     recreate_original(executor, entry)
     agent, observed = original(executor, entry, restarting=restarting)
@@ -546,6 +579,7 @@ def compensate(executor) -> dict | None:
             executor.save()
         except OSError:
             pass
-        if isinstance(error, SafeFailure) and str(error) in {'replacement original unverified', 'replacement snapshot missing'}:
+        if isinstance(error, SafeFailure) and str(error) in {
+                'replacement original unverified', 'replacement snapshot missing', APPLIED_RUNTIME_CHANGED}:
             raise
         raise SafeFailure('replacement authority unverified') from None
