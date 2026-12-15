@@ -144,8 +144,11 @@ def materialize(
     source: Any, placement: dict[str, dict[str, str]], state_directory: pathlib.Path,
 ) -> dict[str, Any]:
     """Publish the whole fleet: desired-fleet.json is shared by every company, so it is never scoped."""
+    return materialize_artifacts(render_artifacts(source, placement), state_directory)
+
+
+def materialize_artifacts(files: dict[str, bytes], state_directory: pathlib.Path) -> dict[str, Any]:
     state = external_directory(state_directory)
-    files = render_artifacts(source, placement)
     receipt = _receipt(files)
     _destination(state, "desired-fleet.json")
     _publish_generation(state, receipt, files)

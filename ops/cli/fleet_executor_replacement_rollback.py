@@ -243,11 +243,16 @@ RUNTIME_KEYED = {'flota.json': ('fleet', 'placement', 'retired', 'bootstrap'),
                  'generated/fleet.json': ('aliases',)}
 
 
-def _artifact(state: Path, generation: str, name: str, digest: str):
-    body = (Path(state) / 'generations' / generation / name).read_bytes()
+def _artifact_bytes(state: Path, generation: str, name: str, digest: str) -> bytes:
+    from fleet_runtime_materialization import _destination
+    body = _destination(Path(state) / 'generations' / generation, name).read_bytes()
     if hashlib.sha256(body).hexdigest() != digest:
         raise ValueError
-    return json.loads(body)
+    return body
+
+
+def _artifact(state: Path, generation: str, name: str, digest: str):
+    return json.loads(_artifact_bytes(state, generation, name, digest))
 
 
 def _without_runtime(document, maps: tuple[str, ...], runtime_key: str):
@@ -271,10 +276,7 @@ def _without_runtime(document, maps: tuple[str, ...], runtime_key: str):
 def differs_only_in_runtime(state: Path, applied: dict, receipt: dict, runtime_key: str) -> bool:
     """Whether publishing `receipt` over the applied generation changes nothing on this host but `runtime_key`.
 
-    Another operation of the same host (a retire, a start) may publish its own applied generation while this one waits
-    to be compensated. The restoration is rendered from the current, revision-locked fleet snapshot, so it already carries
-    that operation's effect: when both generations agree artifact by artifact on every other runtime, the restoration
-    rebases onto the applied generation without undoing anyone else's work. Any other difference keeps it refused."""
+    Every other runtime must already match before admission can use a newer applied generation."""
     own = {f'manifests/{runtime_key}.yaml', f'bootstrap/manifests/{runtime_key}.yaml'}
     left, right = applied['files'], receipt['files']
     for name in sorted((set(left) | set(right)) - own):
@@ -287,6 +289,59 @@ def differs_only_in_runtime(state: Path, applied: dict, receipt: dict, runtime_k
                 != _without_runtime(_artifact(state, receipt['generation'], name, right[name]), maps, runtime_key):
             return False
     return True
+
+
+def assert_restored_identity(inventory: dict, row: dict, runtime_key: str) -> None:
+    identity = (row['tenant'], row.get('alias', runtime_key))
+    for section in ('fleet', 'bootstrap', 'systemPrincipals'):
+        for key, current in inventory.get(section, {}).items():
+            same_identity = (current['tenant'], current.get('alias', key)) == identity
+            if key == runtime_key and (not same_identity or section == 'systemPrincipals'
+                                       or current.get('hostId') not in {None, row.get('hostId')}):
+                raise ValueError('applied runtime belongs to a different placement')
+            if key != runtime_key and same_identity:
+                raise ValueError('applied identity belongs to a different runtime')
+
+
+def rebase_restored_runtime(state: Path, applied: dict, source: dict, runtime_key: str) -> dict:
+    from fleet_runtime_materialization import EXPORTER, materialize_artifacts, render_artifacts
+    files = {name: _artifact_bytes(state, applied['generation'], name, digest)
+             for name, digest in applied['files'].items()}
+    restored = render_artifacts(source, {})
+    inventory = json.loads(files['flota.json'])
+    assert_restored_identity(inventory, json.loads(restored['flota.json'])['fleet'][runtime_key], runtime_key)
+    for name, maps in RUNTIME_KEYED.items():
+        if name not in files:
+            continue
+        document = json.loads(files[name])
+        replacement = json.loads(restored.get(name, b'{}'))
+        updated = dict(document)
+        for field in maps:
+            previous = document.get(field, {})
+            if not isinstance(previous, dict):
+                raise ValueError('applied runtime artifact has an invalid inventory map')
+            rows = dict(previous)
+            rows.pop(runtime_key, None)
+            if runtime_key in replacement.get(field, {}):
+                rows[runtime_key] = replacement[field][runtime_key]
+            if rows != previous:
+                updated[field] = dict(sorted(rows.items()))
+                if field == 'bootstrap' and not rows:
+                    del updated[field]
+        if updated == document:
+            continue
+        if name == 'bootstrap/container-aliases.json' and not json.loads(files['flota.json']).get('bootstrap') \
+                and updated == {'schemaVersion': 2, 'systemPrincipals': {}, 'historicalAliases': {}, 'aliases': {}}:
+            del files[name]
+        elif name == 'flota.json':
+            files[name] = EXPORTER.canonical_bytes(updated)
+        else:
+            files[name] = (json.dumps(updated, indent=2, ensure_ascii=False,
+                                      sort_keys=name == 'generated/fleet.json') + '\n').encode()
+    manifest = f'manifests/{runtime_key}.yaml'
+    files[manifest] = restored[manifest]
+    files.pop(f'bootstrap/{manifest}', None)
+    return materialize_artifacts(files, state)
 
 
 def restore_source(executor, value: dict) -> dict:
@@ -305,19 +360,18 @@ def restore_source(executor, value: dict) -> dict:
         if (member['tenant_id'], member['alias']) != (before['tenant_id'], before['alias'])]
     fields = ('tenant_id', 'alias', 'room_id', 'role', 'enabled')
     source['memberships'].extend({key: member[key] for key in fields} for member in value['previous_memberships'])
-    receipt = executor.materialize_snapshot(source)
-    applied = load_applied_fleet(executor.state)
+    for agent in source['agents']:
+        agent.pop('fleet_baseline', None)
+    runtime_key = executor.context['request']['parameters']['runtime_key']
+    try:
+        applied = load_applied_fleet(executor.state)
+        receipt = rebase_restored_runtime(executor.state, applied, source, runtime_key)
+    except (OSError, KeyError, TypeError, ValueError):
+        raise SafeFailure('replacement original unverified') from None
     current = applied['generation']
     permitted = {executor.journal['expected_applied'], executor.journal.get('admission_pending_generation'),
                  executor.journal.get('admission', {}).get('generation'), receipt['generation']}
     if current not in permitted:
-        runtime_key = executor.context['request']['parameters']['runtime_key']
-        try:
-            rebased = differs_only_in_runtime(executor.state, applied, receipt, runtime_key)
-        except (OSError, KeyError, TypeError, ValueError):
-            rebased = False
-        if not rebased:
-            raise SafeFailure('replacement original unverified')
         rebase = {'from': current, 'to': receipt['generation']}
         history = executor.journal['replacement_compensation'].setdefault('rebased_applied', [])
         if rebase not in history:
