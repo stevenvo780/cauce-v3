@@ -7,6 +7,7 @@ const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const STARTTIME = /^[0-9]{1,20}$/u;
 
 interface LockOwner { pid?: unknown; boot_id?: unknown; starttime?: unknown }
+type LockStatus = "stale" | "owned" | "legacy";
 
 async function readBootId(): Promise<string | undefined> {
   const bootId = (await readFile("/proc/sys/kernel/random/boot_id", "utf8").catch(() => "")).trim();
@@ -33,19 +34,15 @@ function pidIsAlive(pid: number): boolean {
   }
 }
 
-async function ownerIsStale(owner: LockOwner, bootId: string | undefined, mtimeNs: bigint): Promise<boolean> {
+async function ownerStatus(owner: LockOwner, bootId: string | undefined): Promise<LockStatus> {
   const { pid, starttime, boot_id: previousBoot } = owner;
-  if (typeof pid !== "number" || !pidIsAlive(pid)) return true;
-  if (bootId !== undefined && typeof previousBoot === "string" && BOOT_ID.test(previousBoot) && bootId !== previousBoot) return true;
+  if (typeof pid !== "number" || !pidIsAlive(pid)) return "stale";
+  if (previousBoot === undefined && starttime === undefined) return "legacy";
+  if (bootId !== undefined && typeof previousBoot === "string" && BOOT_ID.test(previousBoot) && bootId !== previousBoot) return "stale";
   const currentStarttime = await processStarttime(pid);
-  if (currentStarttime === null) return true;
-  if (typeof starttime === "string" && STARTTIME.test(starttime)) {
-    return currentStarttime !== undefined && currentStarttime !== starttime;
-  }
-  if (previousBoot !== undefined || starttime !== undefined) return false;
-  const stat = await readFile("/proc/stat", "utf8").catch(() => "");
-  const bootTime = /^btime[ \t]+([0-9]{1,20})$/mu.exec(stat)?.[1];
-  return bootTime !== undefined && mtimeNs < BigInt(bootTime) * 1_000_000_000n;
+  if (currentStarttime === null || (currentStarttime !== undefined && typeof starttime === "string"
+      && STARTTIME.test(starttime) && currentStarttime !== starttime)) return "stale";
+  return "owned";
 }
 
 function unlinkCurrent(path: string, expected: BigIntStats): void {
@@ -54,24 +51,26 @@ function unlinkCurrent(path: string, expected: BigIntStats): void {
       && current.ctimeNs === expected.ctimeNs && current.mtimeNs === expected.mtimeNs) unlinkSync(path);
 }
 
-async function reclaimStale(path: string, bootId: string | undefined): Promise<boolean> {
+async function reclaimStale(path: string, bootId: string | undefined): Promise<LockStatus> {
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: unknown) => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   });
-  if (handle === undefined) return true;
+  if (handle === undefined) return "stale";
   try {
     const metadata = await handle.stat({ bigint: true });
-    if (!metadata.isFile()) return false;
+    if (!metadata.isFile()) return "owned";
     const raw = await handle.readFile("utf8");
     let owner: LockOwner | null;
     try { owner = JSON.parse(raw) as LockOwner | null; }
     catch { owner = null; }
-    const stale = owner === null ? Date.now() - Number(metadata.mtimeMs) > 30_000 : await ownerIsStale(owner, bootId, metadata.mtimeNs);
-    if (!stale) return false;
+    const status = owner === null
+      ? (Date.now() - Number(metadata.mtimeMs) > 30_000 ? "stale" : "owned")
+      : await ownerStatus(owner, bootId);
+    if (status !== "stale") return status;
     try { unlinkCurrent(path, metadata); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    return true;
+    return "stale";
   } finally { await handle.close(); }
 }
 
@@ -94,8 +93,13 @@ export class ConsumerLease {
         return undefined;
       });
       if (handle === undefined) {
-        if (await reclaimStale(path, bootId)) continue;
-        throw new ConsumerLeaseError(`A consumer already owns stable alias '${alias}'`);
+        const status = await reclaimStale(path, bootId);
+        if (status === "stale") continue;
+        const message = `A consumer already owns stable alias '${alias}'`;
+        if (status === "legacy") throw new ConsumerLeaseError(`${message}: legacy lock owner cannot be verified. `
+          + "Stop the executor or service, verify no process or open descriptor remains for the alias, "
+          + "then back up and move the lock aside (docs/operacion.md)");
+        throw new ConsumerLeaseError(message);
       }
       const lease = new ConsumerLease(path, handle);
       try {

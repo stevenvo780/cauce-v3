@@ -6,12 +6,14 @@ import { FleetOperationsRepository, hostRequestMessage, type DatabasePool, type 
 import { preparePostgresSuite } from '../../../../packages/store/test/postgres-suite.js';
 import { startTestCaseDatabase, startTestDatabase, type TestDatabase } from '../../../../tests/helpers/postgres.js';
 import { PasswordAuthProvider } from '../password-auth.js';
+import { buildGateway } from '../app.js';
 import { MemoryConsoleUserStore } from '../test-support/console-users.js';
 import { registerHostEnrollmentRoutes } from '../console/host-enrollment.routes.js';
 import { configuredFleetGateway } from './gateway-config.js';
 import { HostCapabilityRegistry } from './host-channel.capabilities.js';
 import { channelCapabilities, channelCompany, channelHost, channelPacket, channelPost, type ChannelHost } from './host-channel.fixtures.js';
 import { registerHostChannelRoutes } from './host-channel.routes.js';
+import { cancelDisabledHostReboots } from './host-reboot.js';
 
 let database: TestDatabase | undefined;
 preparePostgresSuite(import.meta.url, async () => { database = await startTestDatabase(); }, 120_000);
@@ -42,12 +44,12 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
     if (database === undefined) throw new Error('missing test database');
     const { pool, adminPool, close } = await startTestCaseDatabase(database);
     const app = Fastify();
-    registerHostEnrollmentRoutes(app, new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) }),
-      pool, [], undefined, true);
-    registerHostChannelRoutes(app, pool);
     try {
       const company = await channelCompany(pool, 'expired-boot');
       const host = await channelHost(pool, company);
+      registerHostEnrollmentRoutes(app, new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) }),
+        pool, [], undefined, [host.host_id]);
+      registerHostChannelRoutes(app, pool);
       await addAgent(pool, company, host, 'expired-agent');
       await beat(app, host, oldBoot);
       await beat(app, host, newBoot);
@@ -57,7 +59,8 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
         'detected_at',clock_timestamp()-interval '31 minutes','next_at',clock_timestamp()+interval '1 minute','attempted','[]'::jsonb))
         WHERE host_id=$1`, [host.host_id]);
       const { reconcileFleetHostReboots: reconcile } = await configuredFleetGateway(pool, { available: false, actions: [], placements: [] },
-        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1' }, { hostCapabilityRegistry: new HostCapabilityRegistry(pool) });
+        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: host.host_id },
+        { hostCapabilityRegistry: new HostCapabilityRegistry(pool) });
       if (reconcile === undefined) throw new Error('missing reboot reconciler');
       for (const check of ['expired', 'next heartbeat']) {
         await reconcile();
@@ -99,18 +102,18 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
     const { pool, adminPool, close } = await startTestCaseDatabase(database);
     const app = Fastify();
     const auth = new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) });
-    registerHostEnrollmentRoutes(app, auth, pool, [], undefined, true);
-    registerHostChannelRoutes(app, pool);
     try {
       const company = await channelCompany(pool, 'reboot');
       const host = await channelHost(pool, company);
       const otherHost = await channelHost(pool, company, 'reboot-other');
+      registerHostEnrollmentRoutes(app, auth, pool, [], undefined, [host.host_id]);
+      registerHostChannelRoutes(app, pool);
       const registry = new HostCapabilityRegistry(pool);
       const options = { hostCapabilityRegistry: registry };
       const unavailable: FleetCapability = { available: false, actions: [], placements: [], reason: 'executor_unconfigured' };
       expect((await configuredFleetGateway(pool, unavailable, {}, options)).reconcileFleetHostReboots).toBeUndefined();
       const { reconcileFleetHostReboots: reconcile } = await configuredFleetGateway(pool, unavailable,
-        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1' }, options);
+        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: host.host_id }, options);
       if (reconcile === undefined) throw new Error('missing reboot reconciler');
       const repository = new FleetOperationsRepository(pool);
       const subject = `console:${company.user.id}`;
@@ -177,6 +180,7 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
       expect(prepare.statusCode, prepare.body).toBe(200);
       expect(prepare.json()).toMatchObject({ operation: { steps: [{ name: 'prepare', status: 'succeeded' },
         { name: 'runtime' }, { name: 'authenticate' }, { name: 'profile' }, { name: 'verify' }, { name: 'admission' }] } });
+      await cancelDisabledHostReboots(pool, []);
       expect((await channelPost(app, host, { resource: 'fleet_operation', action: 'start_step', claim: fence, step: 'runtime' })).statusCode).toBe(200);
       const failed = await channelPost(app, host, { resource: 'fleet_operation', action: 'fail', claim: fence,
         error: { code: 'STEP_FAILED', step: 'runtime', retryable: true } });
@@ -214,5 +218,95 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
       expect(new Set(finished.map(operation => JSON.stringify(operation.target))).size).toBe(12);
       expect(finished.find(operation => operation.id === first.id)?.status).toBe('failed');
     } finally { await app.close(); await close(); }
+  });
+
+  it('only enqueues for the canary even if another host has a fresh plan', async () => {
+    if (database === undefined) throw new Error('missing test database');
+    const { pool, adminPool, close } = await startTestCaseDatabase(database);
+    const app = Fastify();
+    const auth = new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) });
+    const capability: FleetCapability = { available: false, actions: [], placements: [] };
+    const options = { hostCapabilityRegistry: new HostCapabilityRegistry(pool) };
+    try {
+      const canaryCompany = await channelCompany(pool, 'canary-boot');
+      const outsideCompany = await channelCompany(pool, 'outside-boot');
+      const canary = await channelHost(pool, canaryCompany);
+      const outside = await channelHost(pool, outsideCompany);
+      await addAgent(pool, canaryCompany, canary, 'canary-agent');
+      await addAgent(pool, outsideCompany, outside, 'outside-agent');
+      registerHostEnrollmentRoutes(app, auth, pool, [], undefined, [canary.host_id, outside.host_id]);
+      registerHostChannelRoutes(app, pool);
+      for (const host of [canary, outside]) await beat(app, host, oldBoot);
+      const { reconcileFleetHostReboots: reconcile } = await configuredFleetGateway(pool, capability,
+        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: canary.host_id }, options);
+      if (!reconcile) throw new Error('missing reboot reconciler');
+      for (const host of [canary, outside]) {
+        await beat(app, host, newBoot);
+        expect((await channelPost(app, host, { ...channelCapabilities(), boot_id: newBoot, reboot_start: true })).statusCode).toBe(200);
+      }
+      expect((await adminPool.query("SELECT count(*)::int AS count FROM fleet_host_identities WHERE report ? 'reboot'")).rows)
+        .toEqual([{ count: 2 }]);
+      const disabled = await configuredFleetGateway(pool, capability, { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1' }, options);
+      await disabled.reconcileFleetHostReboots?.();
+      expect((await pool.query('SELECT 1 FROM fleet_operations')).rowCount).toBe(0);
+      await reconcile();
+      expect((await pool.query('SELECT executor_host FROM fleet_operations')).rows).toEqual([{ executor_host: canary.host_id }]);
+    } finally { await app.close(); await close(); }
+  });
+
+  it.each(['off', 'removed'] as const)('audits cancellation before prepare when recovery is %s', async (mode) => {
+    if (database === undefined) throw new Error('missing test database');
+    const { pool, adminPool, close } = await startTestCaseDatabase(database);
+    const app = Fastify();
+    const auth = () => new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) });
+    const capability: FleetCapability = { available: false, actions: [], placements: [] };
+    const options = { hostCapabilityRegistry: new HostCapabilityRegistry(pool) };
+    let gateway: FastifyInstance | undefined;
+    try {
+      const company = await channelCompany(pool, 'disabled-boot');
+      const host = await channelHost(pool, company);
+      const allowed = await channelHost(pool, company, 'disabled-boot-other');
+      registerHostEnrollmentRoutes(app, auth(), pool, [], undefined, [host.host_id]);
+      registerHostChannelRoutes(app, pool);
+      await addAgent(pool, company, host, 'reboot-agent');
+      await beat(app, host, oldBoot);
+      await beat(app, host, newBoot);
+      expect((await channelPost(app, host, { ...channelCapabilities(), boot_id: newBoot, reboot_start: true })).statusCode).toBe(200);
+      const { reconcileFleetHostReboots: reconcile } = await configuredFleetGateway(pool, capability,
+        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: host.host_id }, options);
+      if (!reconcile) throw new Error('missing reboot reconciler');
+      await reconcile();
+      const operation = (await pool.query<{ id: string }>("SELECT id FROM fleet_operations WHERE status='queued'")).rows[0];
+      if (!operation) throw new Error('missing queued reboot operation');
+      const claim = mode === 'removed'
+        ? (await channelPost(app, host, { resource: 'fleet_operation', action: 'claim' })).json<{ claim: FleetOperationClaim }>().claim
+        : undefined;
+      if (claim !== undefined) expect(claim.operation.id).toBe(operation.id);
+      const environment = mode === 'off'
+        ? { CAUCE_FLEET_HOST_REBOOT_ENABLED: '0', CAUCE_FLEET_HOST_REBOOT_HOSTS: host.host_id }
+        : { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: allowed.host_id };
+      const config = await configuredFleetGateway(pool, capability, environment, options);
+      gateway = await buildGateway({ pool, authProvider: auth(), ...config, ...options });
+      await gateway.ready();
+      expect((await pool.query(`SELECT status,desired_revision,
+        worker_id IS NULL AND claim_token IS NULL AND lease_expires_at IS NULL AS released
+        FROM fleet_operations WHERE id=$1`, [operation.id])).rows).toEqual([
+        { status: 'cancelled', desired_revision: null, released: true },
+      ]);
+      expect((await pool.query("SELECT metadata FROM fleet_operation_events WHERE operation_id=$1 AND event='cancelled'", [operation.id])).rows)
+        .toEqual([{ metadata: { reason: 'host_reboot_disabled', host_id: host.host_id } }]);
+      if (claim !== undefined) {
+        const fence = { operation_id: operation.id, claim_token: claim.claim_token, epoch: claim.epoch };
+        expect((await channelPost(gateway, host, { resource: 'fleet_operation', action: 'prepare', claim: fence })).statusCode).toBe(403);
+      }
+      const next = await channelPost(gateway, host, { resource: 'fleet_operation', action: 'claim' });
+      expect(next.statusCode).toBe(200);
+      expect(next.json<{ claim: FleetOperationClaim | null }>().claim === null).toBe(true);
+      expect((await pool.query("SELECT lifecycle_state,enabled FROM agents WHERE alias='reboot-agent'")).rows)
+        .toEqual([{ lifecycle_state: 'ready', enabled: true }]);
+      await beat(gateway, host, newBoot);
+      expect((await adminPool.query("SELECT report ? 'reboot' AS pending FROM fleet_host_identities WHERE host_id=$1", [host.host_id])).rows)
+        .toEqual([{ pending: false }]);
+    } finally { await gateway?.close(); await app.close(); await close(); }
   });
 });

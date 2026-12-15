@@ -41,7 +41,7 @@ function errorResponse(error: unknown, reply: FastifyReply): unknown {
 }
 /** With `setup`, invitations anchor its signer so the computer never trusts the first setup package it sees. */
 export function registerHostEnrollmentRoutes(app: FastifyInstance, provider: AuthProvider, pool: DatabasePool,
-  readyHostIds: readonly string[] = [], setup?: HostSetupPackager, reconcileReboots = false): void {
+  readyHostIds: readonly string[] = [], setup?: HostSetupPackager, rebootHosts: readonly string[] = []): void {
   const repository = new HostEnrollmentRepository(pool,readyHostIds);
   const anchor = setup === undefined ? {} : { setup_signer_fingerprint: setup.signerFingerprint };
   const claims = windowLimiter(20, 'host enrollment rate exceeded');
@@ -90,7 +90,7 @@ export function registerHostEnrollmentRoutes(app: FastifyInstance, provider: Aut
       if (request.headers.cookie !== undefined) throw new AuthorizationError('host identity requests cannot use a browser session');
       hostClients(rateLimitKey(request.ip));
       const { host_id } = HostParams.parse(request.params);
-      return await repository.heartbeat(host_id,request.body,heartbeats,reconcileReboots);
+      return await repository.heartbeat(host_id,request.body,heartbeats,rebootHosts.includes(host_id));
     } catch (error) { return errorResponse(error,reply); }
   });
   app.post('/v3/fleet/hosts/:host_id/setup', { bodyLimit:4096 }, async (request,reply) => {

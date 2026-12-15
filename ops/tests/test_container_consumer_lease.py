@@ -92,16 +92,18 @@ class ConsumerLeaseTests(unittest.TestCase):
                 self.retire()
             self.assertEqual(self.path.read_bytes(), body)
 
-    def test_legacy_pid_recycled_after_reboot_can_be_retired(self):
+    def test_legacy_lock_predating_boot_can_only_be_retired_after_pid_dies(self):
         boot = next(int(line.split()[1]) for line in pathlib.Path("/proc/stat").read_text().splitlines()
                     if line.startswith("btime "))
-        body = json.dumps({"pid": os.getpid(), "instance_id": "owned-instance"}).encode()
-        self.write(body)
-        os.utime(self.path, (boot, boot))
-        with self.assertRaises(PermanentError):
-            self.retire()
-        self.assertEqual(self.path.read_bytes(), body)
-        os.utime(self.path, (boot - 1, boot - 1))
+        with child_process("import sys; print('ready',flush=True); sys.stdin.read()") as child:
+            body = json.dumps({"pid": child.pid, "instance_id": "owned-instance"}).encode()
+            self.write(body)
+            before = self.path.stat()
+            os.utime(self.path, ns=(before.st_atime_ns, (boot - 1) * 1_000_000_000))
+            with self.assertRaisesRegex(PermanentError, r"legacy lock.*Stop the executor or service.*docs/operacion\.md"):
+                self.retire()
+            self.assertEqual(self.path.stat().st_ino, before.st_ino)
+            self.assertEqual(self.path.read_bytes(), body)
         self.assertTrue(self.retire())
         self.assertFalse(self.path.exists())
 

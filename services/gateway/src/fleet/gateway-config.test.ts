@@ -30,6 +30,23 @@ describe('fleet gateway deployment configuration', () => {
   it('keeps unconfigured fleet actions unavailable', async () => {
     expect(await configuredFleetGateway(pool, { available: false, actions: [], placements: [] }, {})).toEqual({});
   });
+  it('requires both the reboot switch and an explicit host list', async () => {
+    for (const environment of [
+      { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1' },
+      { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: ' ' },
+      { CAUCE_FLEET_HOST_REBOOT_ENABLED: '0', CAUCE_FLEET_HOST_REBOOT_HOSTS: 'server' },
+    ]) {
+      const result = await configuredFleetGateway(pool, capability, environment);
+      expect(result.fleetHostRebootHosts).toEqual([]);
+      expect(result.reconcileFleetHostReboots).toBeUndefined();
+    }
+    const enabled = { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1', CAUCE_FLEET_HOST_REBOOT_HOSTS: ' server, remote,server ' };
+    const result = await configuredFleetGateway(pool, capability, enabled);
+    expect(result.fleetHostRebootHosts).toEqual(['server', 'remote']);
+    expect(result.reconcileFleetHostReboots).toBeTypeOf('function');
+    await expect(configuredFleetGateway(pool, capability, { ...enabled, CAUCE_FLEET_HOST_REBOOT_HOSTS: '*' }))
+      .rejects.toThrow('Invalid fleet host reboot hosts');
+  });
   it('binds one durable coordinator and router only from a private matching host catalog', async () => {
     const { filename, environment } = await config();
     const result = await configuredFleetGateway(pool, capability, environment);

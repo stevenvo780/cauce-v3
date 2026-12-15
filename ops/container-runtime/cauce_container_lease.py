@@ -8,7 +8,7 @@ import signal
 import stat
 
 from cauce_container_base import ALIAS_RE, WIRE_ALIAS_RE, PermanentError, canonical_absolute, open_directory
-from cauce_container_proc import matched_fs_credentials, proc_stat, selected_environment
+from cauce_container_proc import matched_fs_credentials, selected_environment
 
 MAX_LEASE_BYTES = 1024
 INSTANCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,127}")
@@ -53,7 +53,7 @@ def legacy_owner_pid(raw: bytes) -> int | None:
     return document["pid"] if document.keys() == {"pid", "instance_id"} else None
 
 
-def legacy_owner_is_stale(pid: int, mtime_ns: int) -> bool:
+def legacy_owner_is_stale(pid: int) -> bool:
     if pid > 0x7fff_ffff:
         return True
     try:
@@ -62,17 +62,7 @@ def legacy_owner_is_stale(pid: int, mtime_ns: int) -> bool:
         return True
     except OSError:
         pass
-    try:
-        if proc_stat(pid)["state"] in ("Z", "X"):
-            return True
-    except (OSError, ValueError, PermanentError):
-        pass
-    try:
-        with open("/proc/stat", encoding="ascii") as stream:
-            boot = re.search(r"^btime[ \t]+([0-9]{1,20})$", stream.read(), re.MULTILINE)
-    except (OSError, UnicodeError):
-        return False
-    return boot is not None and mtime_ns < int(boot[1]) * 1_000_000_000
+    return False
 
 
 def lease_identity(details: os.stat_result, uid: int, gid: int) -> tuple[int, ...]:
@@ -112,8 +102,10 @@ def retire_consumer_lease(state_fd: int, state_directory: str, runtime_alias: st
         if len(raw) != original[6]:
             raise PermanentError("consumer lease changed while it was inspected")
         pid = legacy_owner_pid(raw)
-        if pid is not None and not legacy_owner_is_stale(pid, metadata.st_mtime_ns):
-            raise PermanentError("legacy consumer lease may still have a live owner")
+        if pid is not None and not legacy_owner_is_stale(pid):
+            raise PermanentError("legacy lock owner cannot be verified. Stop the executor or service, "
+                                 "verify no process or open descriptor remains for the alias, "
+                                 "then back up and move the lock aside (docs/operacion.md)")
         assert_alias_quiescent(runtime_alias, wire_alias, state_directory)
         previous_handler = signal.signal(signal.SIGIO, lease_break)
         try:

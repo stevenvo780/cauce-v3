@@ -13,7 +13,7 @@ import { HostLegacyAdoptionProbe } from './adoption-bridge-client.js';
 import { createLegacyFleetAdoptionService } from './adoption.js';
 import type { HostCapabilityRegistry } from './host-channel.capabilities.js';
 import type { FleetOperationsRepositoryBinding } from '../console/fleet-operations.routes.js';
-import { createHostRebootReconciler, hostRebootEnabled } from './host-reboot.js';
+import { createHostRebootReconciler, hostRebootHosts } from './host-reboot.js';
 
 const Path = z.string().refine(value => value.startsWith('/') && normalize(value) === value && !/[\p{Cc}]/u.test(value));
 const Host = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u);
@@ -139,8 +139,8 @@ export async function configuredFleetGateway(pool: DatabasePool, capability: Fle
     };
   };
   const binding=repository===undefined?undefined:bind(repository);
-  const rebootEnabled = hostRebootEnabled(environment);
-  const reconcileFleetHostReboots = !rebootEnabled || repository === undefined ? undefined : createHostRebootReconciler(pool,
+  const rebootHosts = hostRebootHosts(environment);
+  const reconcileFleetHostReboots = rebootHosts.length === 0 || repository === undefined ? undefined : createHostRebootReconciler(pool, rebootHosts,
     async (client, origin, request) => {
       const tenant = request.target.tenant_id;
       const active = await approved(client, tenant, HOST_REBOOT_ALIAS, request, HOST_REBOOT_ACTOR, undefined, origin);
@@ -155,5 +155,5 @@ export async function configuredFleetGateway(pool: DatabasePool, capability: Fle
   return { ...(providerAuthService === undefined ? {} : { providerAuthService }),
     ...(reconcileFleetHostReboots === undefined ? {} : { reconcileFleetHostReboots }),
     ...(legacyFleetAdoptionService === undefined ? {} : { legacyFleetAdoptionService }),
-    ...(binding === undefined ? {} : { fleetOperationsRepository: binding, fleetCapability: capability }) };
+    ...(binding === undefined ? {} : { fleetOperationsRepository: binding, fleetCapability: capability, fleetHostRebootHosts: rebootHosts }) };
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -72,17 +72,29 @@ test('legacy consumer lease preserves a live non-Node owner from the current boo
   assert.deepEqual(JSON.parse(await readFile(lock.path, 'utf8')), owner);
 });
 
-test('legacy consumer lease replaces a PID recycled after reboot and preserves a lock at boot time', linuxOnly, async t => {
+test('legacy consumer lease denies a second owner even when the open lock predates boot', linuxOnly, async t => {
   const lock = await fixture(t);
-  const stat = await readFile('/proc/stat', 'utf8');
-  const boot = Number(/^btime ([0-9]+)$/mu.exec(stat)?.[1]);
+  const child = spawn(process.execPath, ['-e', `
+    const fs = require('node:fs');
+    const fd = fs.openSync(process.argv[1], 'wx', 0o600);
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, instance_id: 'old-instance' }));
+    console.log('ready');
+    setInterval(() => {}, 1e4);
+  `, lock.path]);
+  const exited = once(child, 'exit');
+  t.after(async () => { child.kill(); await exited; });
+  await once(child.stdout, 'data');
+  const kernel = await readFile('/proc/stat', 'utf8');
+  const boot = Number(/^btime ([0-9]+)$/mu.exec(kernel)?.[1]);
   assert.ok(boot > 0);
-  await lock.write({ pid: process.pid, instance_id: 'old-instance' });
-  await utimes(lock.path, boot, boot);
-  await assert.rejects(lock.acquire(), /already owns stable alias/u);
-  await utimes(lock.path, boot - 1, boot - 1);
-  const lease = await lock.acquire();
-  await lease.release();
+  const before = await stat(lock.path);
+  await utimes(lock.path, before.atime, boot - 1);
+  await assert.rejects(async () => {
+    const lease = await lock.acquire();
+    await lease.release();
+  }, /legacy lock.*Stop the executor or service.*docs\/operacion\.md/u);
+  assert.equal((await stat(lock.path)).ino, before.ino);
+  assert.deepEqual(JSON.parse(await readFile(lock.path, 'utf8')), { pid: child.pid, instance_id: 'old-instance' });
 });
 
 test('legacy consumer lease replaces a dead owner from the current boot', linuxOnly, async t => {

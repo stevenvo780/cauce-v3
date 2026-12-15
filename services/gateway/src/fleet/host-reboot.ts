@@ -1,5 +1,5 @@
-import type { FleetOperationRequest } from '@cauce/protocol';
-import { FLEET_MAINTENANCE_DEFERRED, FleetOperationError, hostRebootKey, hostRebootPlanExpired, lockFleetRevision, nextHostRebootAgent, recordHostRebootAttempt, withTransaction,
+import { FleetHostIdSchema, type FleetOperationRequest } from '@cauce/protocol';
+import { FLEET_MAINTENANCE_DEFERRED, FleetOperationError, HOST_REBOOT_ACTOR, HOST_REBOOT_ALIAS, hostRebootKey, hostRebootPlanExpired, lockFleetRevision, nextHostRebootAgent, recordHostRebootAttempt, withTransaction,
   type DatabaseClient, type DatabasePool, type HostRebootAgent, type HostRebootOrigin, type HostRebootPlan } from '@cauce/store';
 
 type SubmitStart = (client: DatabaseClient, origin: HostRebootOrigin, request: FleetOperationRequest) => Promise<void>;
@@ -15,15 +15,39 @@ const readyHost = `FROM fleet_host_identities identity
     AND identity.capabilities->'reboot_start'='true'::jsonb
     AND jsonb_array_length(COALESCE(identity.capabilities->'templates','[]'::jsonb))>0`;
 
-export function hostRebootEnabled(environment: NodeJS.ProcessEnv): boolean {
+export function hostRebootHosts(environment: NodeJS.ProcessEnv): readonly string[] {
   const setting = environment.CAUCE_FLEET_HOST_REBOOT_ENABLED;
   if (setting !== undefined && setting !== '0' && setting !== '1') throw new Error('Invalid fleet host reboot setting');
-  return setting === '1';
+  const hosts = environment.CAUCE_FLEET_HOST_REBOOT_HOSTS?.trim();
+  if (setting !== '1' || !hosts) return [];
+  const allowed = hosts.split(',').map(host => host.trim());
+  if (allowed.some(host => !FleetHostIdSchema.safeParse(host).success)) throw new Error('Invalid fleet host reboot hosts');
+  return [...new Set(allowed)];
 }
 
-export function createHostRebootReconciler(pool: DatabasePool, submitStart: SubmitStart): () => Promise<void> {
+export async function cancelDisabledHostReboots(pool: DatabasePool, allowedHosts: readonly string[]): Promise<void> {
+  await withTransaction(pool, async client => {
+    await lockFleetRevision(client);
+    await client.query(`WITH cancelled AS (
+      UPDATE fleet_operations operation SET status='cancelled',cancel_requested=true,version=operation.version+1,
+        epoch=epoch+1,worker_id=NULL,claim_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp(),
+        error='{"code":"CANCELLED","retryable":false}'
+      FROM fleet_operation_events queued
+      WHERE queued.operation_id=operation.id AND queued.version=0 AND queued.event='queued'
+        AND queued.metadata->>'actor_subject'=$2 AND operation.kind='start' AND operation.actor_alias=$3
+        AND operation.status IN ('queued','running','cancelling','failed') AND operation.desired_revision IS NULL
+        AND NOT COALESCE(queued.metadata#>>'{host_reboot,host_id}'=ANY($1::text[]),false)
+      RETURNING operation.id,operation.version,queued.metadata#>>'{host_reboot,host_id}' AS host_id
+    ) INSERT INTO fleet_operation_events(operation_id,version,event,metadata)
+      SELECT id,version,'cancelled',jsonb_build_object('reason','host_reboot_disabled','host_id',host_id) FROM cancelled`,
+    [allowedHosts, HOST_REBOOT_ACTOR, HOST_REBOOT_ALIAS]);
+  });
+}
+
+export function createHostRebootReconciler(pool: DatabasePool, allowedHosts: readonly string[], submitStart: SubmitStart): () => Promise<void> {
   return async () => {
-    const hosts = await pool.query<{ host_id: string }>(`SELECT identity.host_id ${readyHost} ORDER BY identity.host_id`);
+    const hosts = await pool.query<{ host_id: string }>(`SELECT identity.host_id ${readyHost}
+      AND identity.host_id=ANY($1::text[]) ORDER BY identity.host_id`, [allowedHosts]);
     for (const { host_id } of hosts.rows) await withTransaction(pool, async client => {
       await lockFleetRevision(client);
       const host = (await client.query<RebootHost>(`SELECT identity.host_id,identity.company_id,identity.enrollment_id,

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import type { FastifyInstance } from 'fastify';
 import { vi } from 'vitest';
 import type { RawData, WebSocket } from 'ws';
@@ -58,7 +59,11 @@ export class FixedAuthProvider implements AuthProvider {
 }
 
 export function fakePool(row: Record<string, unknown> = { '?column?': 1 }): DatabasePool {
-  return { query: vi.fn(async () => ({ rows: [row], rowCount: 1 })) } as unknown as DatabasePool;
+  const client = Object.assign(new EventEmitter(), {
+    query: vi.fn(async (sql: string) => ({ rows: sql.includes('AS timeout_ms') ? [{ timeout_ms: 0 }] : [], rowCount: 0 })),
+    release: vi.fn(),
+  });
+  return { query: vi.fn(async () => ({ rows: [row], rowCount: 1 })), connect: async () => client } as unknown as DatabasePool;
 }
 
 export const noDeliveryWakes: NonNullable<GatewayOptions['deliveryWakeSubscriber']> = async () => async () => undefined;
