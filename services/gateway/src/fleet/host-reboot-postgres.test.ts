@@ -19,9 +19,10 @@ afterAll(async () => { if (database) { await database.pool.end(); await database
 const oldBoot = 'c34ed7dc-4abd-44eb-95b0-03f7eb80191b';
 const newBoot = '55027d62-ccb6-4be1-aa48-6ca0fc93d267';
 
-async function beat(app: FastifyInstance, host: ChannelHost, boot_id: string): Promise<void> {
+async function beat(app: FastifyInstance, host: ChannelHost, boot_id: string, issuedAt = Date.now(), version = 'test'): Promise<void> {
   const path = `/v3/fleet/hosts/${host.host_id}/heartbeat`;
-  const packet = channelPacket(host, { cli_version: 'test', platform: 'linux', docker_version: null, status: 'reachable', boot_id });
+  const packet = channelPacket(host, { cli_version: version, platform: 'linux', docker_version: null, status: 'reachable', boot_id });
+  packet.issued_at = issuedAt;
   packet.proof = sign(null, Buffer.from(hostRequestMessage('POST', path, packet)), host.keys.privateKey).toString('base64');
   expect((await app.inject({ method: 'POST', url: path, payload: packet })).statusCode).toBe(200);
 }
@@ -37,6 +38,62 @@ async function addAgent(pool: DatabasePool, company: RegisteredCompany, host: Ch
 }
 
 describe('host boot reconciliation with signed executor and PostgreSQL', () => {
+  it('discards a deferred plan after 30 minutes and never rearms it on the same boot', async () => {
+    if (database === undefined) throw new Error('missing test database');
+    const { pool, adminPool, close } = await startTestCaseDatabase(database);
+    const app = Fastify();
+    registerHostEnrollmentRoutes(app, new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) }),
+      pool, [], undefined, true);
+    registerHostChannelRoutes(app, pool);
+    try {
+      const company = await channelCompany(pool, 'expired-boot');
+      const host = await channelHost(pool, company);
+      await addAgent(pool, company, host, 'expired-agent');
+      await beat(app, host, oldBoot);
+      await beat(app, host, newBoot);
+      expect((await channelPost(app, host, { ...channelCapabilities(), boot_id: newBoot, reboot_start: true })).statusCode).toBe(200);
+      await adminPool.query("UPDATE agents SET updated_at=now()-interval '1 hour' WHERE tenant_id=$1", [company.hub.id]);
+      await adminPool.query(`UPDATE fleet_host_identities SET report=jsonb_set(report,'{reboot}',jsonb_build_object(
+        'detected_at',clock_timestamp()-interval '31 minutes','next_at',clock_timestamp()+interval '1 minute','attempted','[]'::jsonb))
+        WHERE host_id=$1`, [host.host_id]);
+      const { reconcileFleetHostReboots: reconcile } = await configuredFleetGateway(pool, { available: false, actions: [], placements: [] },
+        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1' }, { hostCapabilityRegistry: new HostCapabilityRegistry(pool) });
+      if (reconcile === undefined) throw new Error('missing reboot reconciler');
+      for (const check of ['expired', 'next heartbeat']) {
+        await reconcile();
+        expect((await adminPool.query("SELECT report ? 'reboot' AS pending FROM fleet_host_identities WHERE host_id=$1", [host.host_id])).rows,
+          check).toEqual([{ pending: false }]);
+        expect((await adminPool.query("SELECT 1 FROM fleet_operations WHERE company_id=$1 AND kind='start'", [company.company.id])).rowCount)
+          .toBe(0);
+        await beat(app, host, newBoot);
+      }
+    } finally { await app.close(); await close(); }
+  });
+
+  it('refreshes presence and ordinary report fields on an older heartbeat when recovery is disabled', async () => {
+    if (database === undefined) throw new Error('missing test database');
+    const { pool, adminPool, close } = await startTestCaseDatabase(database);
+    const app = Fastify();
+    const auth = new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) });
+    registerHostEnrollmentRoutes(app, auth, pool, []);
+    try {
+      const company = await channelCompany(pool, 'stale-beat');
+      const host = await channelHost(pool, company);
+      const issuedAt = Date.now();
+      await beat(app, host, newBoot, issuedAt);
+      await adminPool.query("UPDATE fleet_host_identities SET last_seen_at=now()-interval '1 day' WHERE host_id=$1", [host.host_id]);
+      await adminPool.query("UPDATE fleet_hosts SET controller_status='unreachable',controller_seen_at=now()-interval '1 day' WHERE host_id=$1", [host.host_id]);
+      await beat(app, host, oldBoot, issuedAt - 1_000, 'older-version');
+      const presence = await adminPool.query(`SELECT identity.report,host.controller_status,
+        identity.last_seen_at>now()-interval '1 minute' AS host_fresh,
+        host.controller_seen_at>now()-interval '1 minute' AS controller_fresh
+        FROM fleet_host_identities identity JOIN fleet_hosts host USING(host_id) WHERE host_id=$1`, [host.host_id]);
+      expect(presence.rows).toEqual([{ controller_status: 'reachable', host_fresh: true, controller_fresh: true,
+        report: { cli_version: 'older-version', platform: 'linux', docker_version: null, status: 'reachable',
+          boot_id: newBoot, boot_report_issued_at: issuedAt } }]);
+    } finally { await app.close(); await close(); }
+  });
+
   it('uses the console repository to enqueue, fence and record one attempt per eligible agent with a shared host limit', async () => {
     if (database === undefined) throw new Error('missing test database');
     const { pool, adminPool, close } = await startTestCaseDatabase(database);
@@ -59,8 +116,9 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
       const subject = `console:${company.user.id}`;
       const operations = async () => (await repository.listRecent(company.hub.id, 'owner', 100, subject))
         .filter(operation => operation.kind === 'start');
-      const reportCapability = async (boot_id: string) => {
-        expect((await channelPost(app, host, { ...channelCapabilities(), boot_id })).statusCode).toBe(200);
+      const reportCapability = async (boot_id: string, reboot_start?: boolean) => {
+        expect((await channelPost(app, host, { ...channelCapabilities(), boot_id,
+          ...(reboot_start === undefined ? {} : { reboot_start }) })).statusCode).toBe(200);
       };
       const elapseSpacing = () => adminPool.query(`UPDATE fleet_host_identities SET report=jsonb_set(report,'{reboot,next_at}',
         to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE host_id=$1`, [host.host_id]);
@@ -89,6 +147,12 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
       await reconcile();
       expect(await operations()).toHaveLength(0);
       await reportCapability(newBoot);
+      await reconcile();
+      expect(await operations()).toHaveLength(0);
+      await reportCapability(newBoot, false);
+      await reconcile();
+      expect(await operations()).toHaveLength(0);
+      await reportCapability(newBoot, true);
       expect((await channelPost(app, host, maintenance)).json()).toEqual({ operations: [] });
       await Promise.all([reconcile(), reconcile()]);
       const [first] = await operations();
@@ -104,6 +168,11 @@ describe('host boot reconciliation with signed executor and PostgreSQL', () => {
       expect(claimResponse.statusCode).toBe(200);
       const { claim } = claimResponse.json<{ claim: FleetOperationClaim }>();
       const fence = { operation_id: claim.operation.id, claim_token: claim.claim_token, epoch: claim.epoch };
+      await reportCapability(newBoot, false);
+      expect((await channelPost(app, host, { resource: 'fleet_operation', action: 'prepare', claim: fence })).statusCode).toBe(403);
+      expect((await adminPool.query('SELECT desired_revision FROM fleet_operations WHERE id=$1', [first.id])).rows)
+        .toEqual([{ desired_revision: null }]);
+      await reportCapability(newBoot, true);
       const prepare = await channelPost(app, host, { resource: 'fleet_operation', action: 'prepare', claim: fence });
       expect(prepare.statusCode, prepare.body).toBe(200);
       expect(prepare.json()).toMatchObject({ operation: { steps: [{ name: 'prepare', status: 'succeeded' },

@@ -52,7 +52,7 @@ export * from './company-purge.js';
 export { CompanyPreferencesUpdateSchema, readCompanyPreferences, writeCompanyPreferences, type CompanyPreferences } from './company-preferences.js';
 export * from './host-enrollment-contracts.js';
 export * from './host-enrollment.js';
-export { nextHostRebootAgent, recordHostRebootAttempt, type HostRebootAgent, type HostRebootPlan } from './host-reboot-report.js';
+export { hostRebootPlanExpired, nextHostRebootAgent, recordHostRebootAttempt, type HostRebootAgent, type HostRebootPlan } from './host-reboot-report.js';
 export { HOST_REBOOT_ACTOR, HOST_REBOOT_ALIAS, hostRebootKey, type HostRebootOrigin } from './repository/fleet-operation-host-reboot.js';
 export { FLEET_MAINTENANCE_DEFERRED } from './repository/fleet-operation-maintenance.js';
 export * from './context-version.js';

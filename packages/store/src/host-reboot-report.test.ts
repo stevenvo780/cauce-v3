@@ -12,6 +12,7 @@ const agent = (alias: string, overrides: Partial<HostRebootAgent> = {}): HostReb
 
 describe('host reboot recovery', () => {
   it('arms only on a new signed boot ID and preserves progress across duplicate beats', () => {
+    expect(nextHostBootReport({}, undefined, 1, now, false)).toEqual({});
     const first = nextHostBootReport({}, oldBoot, 1, now, true);
     expect(first).toEqual({ boot_id: oldBoot, boot_report_issued_at: 1 });
     const changed = nextHostBootReport(first, newBoot, 2, now, true);
@@ -33,6 +34,19 @@ describe('host reboot recovery', () => {
     expect(nextHostRebootAgent(reboot, agents, now)).toEqual({ target: agent('ready') });
     expect(nextHostRebootAgent(reboot, [oldLease], now)).toEqual({ done: false });
     expect(nextHostRebootAgent(reboot, agents.slice(0, -1).filter(a => a !== oldLease), now)).toEqual({ done: true });
+  });
+
+  it('expires a plan at 30 minutes even if the next attempt is deferred', () => {
+    const report = nextHostBootReport({ boot_id: oldBoot }, newBoot, 1, now, true);
+    if (report.reboot === undefined) throw new Error('missing reboot plan');
+    const deadline = new Date(now.getTime() + 30 * 60_000);
+    const before = new Date(deadline.getTime() - 1);
+    const ready = agent('ready');
+    const deferred = { ...report.reboot, next_at: new Date(deadline.getTime() + 20_000).toISOString() };
+
+    expect(nextHostRebootAgent(report.reboot, [ready], before)).toEqual({ target: ready });
+    expect(nextHostRebootAgent(deferred, [ready], deadline)).toEqual({ done: true });
+    expect(nextHostBootReport(report, newBoot, 2, deadline, true).reboot).toBeUndefined();
   });
 
   it('spaces attempts by 20 seconds, never repeats an alias in its tenant, and stops at 12', () => {

@@ -168,19 +168,20 @@ it('passes the same bounded Docker selection to export and persistent read helpe
   } finally {vi.unstubAllEnvs();}
 });
 
-it('publishes unavailable quota actions from the executor receipt on the enrolled host channel', async () => {
+it.each([{}, { reboot_start: true }])('publishes quota and explicit reboot support from the executor receipt: %j', async reboot => {
   directory = await mkdtemp(join(tmpdir(), 'cauce-capabilities-'));
   const policy = join(directory, 'policy.json'); await writeFile(policy, '{}', { mode: 0o600 });
-  const request = vi.fn().mockResolvedValue({});
+  const request = vi.fn<(method: string, path: string, payload: Record<string, unknown>) => Promise<object>>().mockResolvedValue({});
   vi.spyOn(SignedHostChannel, 'load').mockResolvedValue({ identity: { host_id: 'test-host' }, request } as unknown as SignedHostChannel);
-  vi.mocked(boundedProviderReceipt).mockResolvedValue({ available: false, actions: [], placements: [],
+  vi.mocked(boundedProviderReceipt).mockResolvedValue({ available: true, actions: ['start'], placements: [], ...reboot,
     quota_environments: { providers: ['codex'], actions: { codex: ['query'] }, unavailable } });
   await runEnrolledFleetHost(readFleetHostConfig({ CAUCE_FLEET_PROJECT_ROOT: directory, CAUCE_FLEET_HOST: 'test-host',
     CAUCE_FLEET_WORKER_ID: 'test-worker', CAUCE_FLEET_PYTHON: '/usr/bin/python3',
     CAUCE_FLEET_EXECUTABLE: join(directory, 'executor.py'), CAUCE_FLEET_POLICY_FILE: policy,
     CAUCE_FLEET_IDENTITY_DIRECTORY: join(directory, 'identity') }));
-  expect(request).toHaveBeenCalledWith('POST', '/v3/fleet/hosts/test-host/channel',
-    expect.objectContaining({ quota_provider_unavailable: unavailable, quota_provider_actions: { codex: ['query'] } }));
+  const signedReport = request.mock.calls.find(([, path]) => path === '/v3/fleet/hosts/test-host/channel')?.[2];
+  expect(signedReport).toMatchObject({ quota_provider_unavailable: unavailable, quota_provider_actions: { codex: ['query'] } });
+  expect(signedReport?.reboot_start).toBe(reboot.reboot_start);
 });
 
 it('names what the enrolled provider auth policy rejects at startup and keeps the executor running', async () => {

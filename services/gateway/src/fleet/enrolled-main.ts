@@ -33,12 +33,14 @@ async function capabilityReport(config: FleetHostConfig, signal: AbortSignal) {
     if (!info.isFile() || info.uid !== process.geteuid?.() || info.nlink !== 1 || (info.mode & 0o022) !== 0 || info.size > 1_048_576) throw new Error('Host policy is unavailable');
     digest = createHash('sha256').update(await file.readFile()).digest('hex');
   } finally { await file.close(); }
-  const raw = z.record(z.string(), z.unknown()).parse(await boundedProviderReceipt(config.command.python,
-    [config.command.executable, '--policy', config.command.policyFile, '--capabilities'], '{}', signal, config.command.timeoutMs));
-  const { quota_environments: quota, space_backup: backup, execution_scope: scope, ...fleet } = raw;
+  const raw = z.record(z.string(), z.unknown()).parse(await boundedProviderReceipt('/usr/bin/env',
+    ['CAUCE_FLEET_ENROLLED_CAPABILITIES=1', config.command.python, config.command.executable, '--policy', config.command.policyFile,
+      '--capabilities'], '{}', signal, config.command.timeoutMs));
+  const { quota_environments: quota, space_backup: backup, execution_scope: scope, reboot_start: reboot, ...fleet } = raw;
   const spaceBackup = z.boolean().optional().parse(backup);
   const executionScope = z.literal('backups').optional().parse(scope);
   const capabilities = FleetCapabilitySchema.parse(fleet);
+  const rebootStart = z.boolean().optional().parse(reboot) === true && capabilities.actions.includes('start');
   if (capabilities.placements.some(placement => placement.host_id !== config.host)) throw new Error('Host policy identity differs from its enrolled computer');
   const quotaCapabilities = quota === undefined ? undefined : QuotaCapabilities.parse(quota);
   const templates = capabilities.placements.flatMap(placement => (placement.runtimes ?? []).map(runtime => ({ ...runtime,
@@ -46,6 +48,7 @@ async function capabilityReport(config: FleetHostConfig, signal: AbortSignal) {
   return HostCapabilitiesSchema.parse({ resource: 'host', action: 'capabilities', schemaVersion: 1,
     executor_version: '4.0.0', policy_sha256: digest, fleet_executor: capabilities.available,
     templates, agent_recovery: capabilities.actions.includes('recover'), agent_recovery_preflight: executionScope !== 'backups',
+    ...(rebootStart ? { reboot_start: true } : {}),
     space_backup: spaceBackup ?? capabilities.available, ...(executionScope === undefined ? {} : { execution_scope: executionScope }),
     quota_executor: quotaCapabilities !== undefined,
     quota_providers: quotaCapabilities?.providers ?? [],quota_provider_actions:quotaCapabilities?.actions ?? {},

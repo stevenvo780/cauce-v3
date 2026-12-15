@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -59,18 +59,40 @@ test('consumer lease replaces an owner from a different boot even when its PID a
   await lease.release();
 });
 
-test('legacy consumer lease replaces a live non-Node process but preserves a possible Node consumer', linuxOnly, async t => {
+test('legacy consumer lease preserves a live non-Node owner from the current boot', linuxOnly, async t => {
   const lock = await fixture(t);
   const child = spawn('/bin/sleep', ['60']);
   const exited = once(child, 'exit');
   t.after(async () => { child.kill(); await exited; });
   await once(child, 'spawn');
   assert.ok(child.pid);
+  const owner = { pid: child.pid, instance_id: 'old-instance' };
+  await lock.write(owner);
+  await assert.rejects(lock.acquire(), /already owns stable alias/u);
+  assert.deepEqual(JSON.parse(await readFile(lock.path, 'utf8')), owner);
+});
+
+test('legacy consumer lease replaces a PID recycled after reboot and preserves a lock at boot time', linuxOnly, async t => {
+  const lock = await fixture(t);
+  const stat = await readFile('/proc/stat', 'utf8');
+  const boot = Number(/^btime ([0-9]+)$/mu.exec(stat)?.[1]);
+  assert.ok(boot > 0);
+  await lock.write({ pid: process.pid, instance_id: 'old-instance' });
+  await utimes(lock.path, boot, boot);
+  await assert.rejects(lock.acquire(), /already owns stable alias/u);
+  await utimes(lock.path, boot - 1, boot - 1);
+  const lease = await lock.acquire();
+  await lease.release();
+});
+
+test('legacy consumer lease replaces a dead owner from the current boot', linuxOnly, async t => {
+  const lock = await fixture(t);
+  const child = spawn('/bin/true');
+  await once(child, 'exit');
+  assert.ok(child.pid);
   await lock.write({ pid: child.pid, instance_id: 'old-instance' });
   const lease = await lock.acquire();
   await lease.release();
-  await lock.write({ pid: process.pid, instance_id: 'old-instance' });
-  await assert.rejects(lock.acquire(), /already owns stable alias/u);
 });
 
 test('consumer lease release preserves a replacement lock', async t => {

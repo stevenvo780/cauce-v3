@@ -156,10 +156,9 @@ export class HostEnrollmentRepository {
         'SELECT report,clock_timestamp() AS now FROM fleet_host_identities WHERE host_id=$1', [host])).rows[0];
       if (!previous) throw new StoreError('forbidden', 'host report identity is unavailable');
       const observation = nextHostBootReport(previous.report, packet.payload.boot_id, packet.issued_at, previous.now, reconcileReboots);
-      if (observation === previous.report) return { ...identity,accepted:true };
       const { boot_id: _bootId, ...payload } = packet.payload;
-      await client.query('UPDATE fleet_host_identities SET report=$2::jsonb,last_seen_at=now() WHERE host_id=$1',
-        [host,JSON.stringify({ ...payload, ...observation })]);
+      const report = observation === previous.report ? null : JSON.stringify({ ...payload, ...observation });
+      await client.query('UPDATE fleet_host_identities SET report=COALESCE($2::jsonb,report),last_seen_at=now() WHERE host_id=$1', [host,report]);
       await client.query("UPDATE fleet_hosts SET controller_status='reachable',controller_seen_at=now() WHERE host_id=$1",[host]);
       return { ...identity,accepted:true };
     },admit);

@@ -21,6 +21,7 @@ from secure_path import open_absolute_directory, open_regular_at
 EXTENSION_TYPES = {'mount', 'network', 'resources', 'gpu', 'ssh', 'docker', 'browser', 'mcp', 'tools', 'full_control', 'model_fallback'}
 EXTENSION_ALLOWED_FIELDS = {'types', 'mount_roots', 'networks', 'docker_access', 'docker_daemon_dedicated'}
 NETWORK_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}')
+REBOOT_START_KEY = re.compile(r'reboot:([a-z][a-z0-9_-]{0,63}):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:([a-z][a-z0-9_-]{0,63})')
 
 
 def admitted_docker_access(value) -> tuple[str, ...]:
@@ -390,7 +391,7 @@ def validate_payload(document) -> dict:
     key = request['idempotency_key']
     if type(request['expected_revision']) is not int or request['expected_revision'] < 0 or not isinstance(key, str):
         raise SafeFailure('invalid request revision or idempotency key')
-    reboot = re.fullmatch(r'reboot:([a-z][a-z0-9_-]{0,63}):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:([a-z][a-z0-9_-]{0,63})', key)
+    reboot = REBOOT_START_KEY.fullmatch(key)
     if re.fullmatch(r'[A-Za-z0-9_-]{8,128}', key) is None and not (
             reboot and request['kind'] == 'start' and reboot[2] == target.get('alias')
             and reboot[1] == document.get('fleet_scope', {}).get('host_id')):

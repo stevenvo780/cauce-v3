@@ -19,19 +19,28 @@ export interface HostBootReport {
   reboot?: HostRebootPlan;
 }
 
+const HOST_REBOOT_TTL_MS = 30 * 60_000;
+
+export function hostRebootPlanExpired(plan: HostRebootPlan, now: Date): boolean {
+  const detectedAt = Date.parse(plan.detected_at);
+  return !Number.isFinite(detectedAt) || now.getTime() >= detectedAt + HOST_REBOOT_TTL_MS;
+}
+
 export function nextHostBootReport(previous: HostBootReport, bootId: string | undefined, issuedAt: number, now: Date,
   enabled: boolean): HostBootReport {
-  if (issuedAt < (previous.boot_report_issued_at ?? 0)) return previous;
-  const latest = bootId ?? previous.boot_id;
-  const report: HostBootReport = { boot_report_issued_at: issuedAt, ...(latest === undefined ? {} : { boot_id: latest }) };
+  const stale = issuedAt < (previous.boot_report_issued_at ?? 0);
+  if (stale && enabled) return previous;
+  const latest = stale ? previous.boot_id : bootId ?? previous.boot_id;
+  const report: HostBootReport = latest === undefined ? {} : { boot_id: latest,
+    boot_report_issued_at: stale || bootId === undefined ? previous.boot_report_issued_at ?? issuedAt : issuedAt };
   if (!enabled || bootId === undefined || previous.boot_id === undefined) return report;
   if (bootId !== previous.boot_id) return { ...report, reboot: { detected_at: now.toISOString(), attempted: [] } };
-  return previous.reboot === undefined ? report : { ...report, reboot: previous.reboot };
+  return previous.reboot === undefined || hostRebootPlanExpired(previous.reboot, now) ? report : { ...report, reboot: previous.reboot };
 }
 
 export function nextHostRebootAgent(plan: HostRebootPlan, agents: readonly HostRebootAgent[], now: Date):
   { target: HostRebootAgent } | { done: boolean } {
-  if (plan.attempted.length >= 12) return { done: true };
+  if (hostRebootPlanExpired(plan, now) || plan.attempted.length >= 12) return { done: true };
   if (plan.next_at !== undefined && now.getTime() < Date.parse(plan.next_at)) return { done: false };
   const eligible = agents.filter(agent => agent.eligible && !agent.seen_since_boot && !agent.open_operation
     && !plan.attempted.some(attempt => attempt.tenant_id === agent.tenant_id && attempt.alias === agent.alias));

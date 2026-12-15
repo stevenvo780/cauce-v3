@@ -1,6 +1,6 @@
 import { constants, lstatSync, unlinkSync, type BigIntStats } from "node:fs";
-import { mkdir, open, readFile, readlink, type FileHandle } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { mkdir, open, readFile, type FileHandle } from "node:fs/promises";
+import { join } from "node:path";
 import { ConsumerLeaseError } from "../errors.js";
 
 const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
@@ -24,16 +24,16 @@ async function processStarttime(pid: number): Promise<string | null | undefined>
 }
 
 function pidIsAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fff_ffff) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
-async function ownerIsStale(owner: LockOwner, bootId: string | undefined): Promise<boolean> {
+async function ownerIsStale(owner: LockOwner, bootId: string | undefined, mtimeNs: bigint): Promise<boolean> {
   const { pid, starttime, boot_id: previousBoot } = owner;
   if (typeof pid !== "number" || !pidIsAlive(pid)) return true;
   if (bootId !== undefined && typeof previousBoot === "string" && BOOT_ID.test(previousBoot) && bootId !== previousBoot) return true;
@@ -42,10 +42,10 @@ async function ownerIsStale(owner: LockOwner, bootId: string | undefined): Promi
   if (typeof starttime === "string" && STARTTIME.test(starttime)) {
     return currentStarttime !== undefined && currentStarttime !== starttime;
   }
-  const executable = await readlink(`/proc/${String(pid)}/exe`).catch(() => undefined);
-  if (executable === undefined) return false;
-  const name = basename(executable).replace(/ \(deleted\)$/u, "");
-  return !["node", "nodejs", basename(process.execPath)].includes(name);
+  if (previousBoot !== undefined || starttime !== undefined) return false;
+  const stat = await readFile("/proc/stat", "utf8").catch(() => "");
+  const bootTime = /^btime[ \t]+([0-9]{1,20})$/mu.exec(stat)?.[1];
+  return bootTime !== undefined && mtimeNs < BigInt(bootTime) * 1_000_000_000n;
 }
 
 function unlinkCurrent(path: string, expected: BigIntStats): void {
@@ -67,7 +67,7 @@ async function reclaimStale(path: string, bootId: string | undefined): Promise<b
     let owner: LockOwner | null;
     try { owner = JSON.parse(raw) as LockOwner | null; }
     catch { owner = null; }
-    const stale = owner === null ? Date.now() - Number(metadata.mtimeMs) > 30_000 : await ownerIsStale(owner, bootId);
+    const stale = owner === null ? Date.now() - Number(metadata.mtimeMs) > 30_000 : await ownerIsStale(owner, bootId, metadata.mtimeNs);
     if (!stale) return false;
     try { unlinkCurrent(path, metadata); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }

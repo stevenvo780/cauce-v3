@@ -1,5 +1,5 @@
 import type { FleetOperationRequest } from '@cauce/protocol';
-import { FLEET_MAINTENANCE_DEFERRED, FleetOperationError, hostRebootKey, lockFleetRevision, nextHostRebootAgent, recordHostRebootAttempt, withTransaction,
+import { FLEET_MAINTENANCE_DEFERRED, FleetOperationError, hostRebootKey, hostRebootPlanExpired, lockFleetRevision, nextHostRebootAgent, recordHostRebootAttempt, withTransaction,
   type DatabaseClient, type DatabasePool, type HostRebootAgent, type HostRebootOrigin, type HostRebootPlan } from '@cauce/store';
 
 type SubmitStart = (client: DatabaseClient, origin: HostRebootOrigin, request: FleetOperationRequest) => Promise<void>;
@@ -12,6 +12,7 @@ const readyHost = `FROM fleet_host_identities identity
     AND identity.capabilities_seen_at>now()-interval '120 seconds'
     AND identity.report ? 'reboot' AND identity.report->>'boot_id'=identity.capabilities->>'boot_id'
     AND identity.capabilities->>'fleet_executor'='true'
+    AND identity.capabilities->'reboot_start'='true'::jsonb
     AND jsonb_array_length(COALESCE(identity.capabilities->'templates','[]'::jsonb))>0`;
 
 export function hostRebootEnabled(environment: NodeJS.ProcessEnv): boolean {
@@ -34,7 +35,12 @@ export function createHostRebootReconciler(pool: DatabasePool, submitStart: Subm
   };
 }
 
+async function discardRebootPlan(client: DatabaseClient, hostId: string): Promise<void> {
+  await client.query("UPDATE fleet_host_identities SET report=report-'reboot' WHERE host_id=$1", [hostId]);
+}
+
 async function reconcileBoot(client: DatabaseClient, { reboot, now, ...origin }: RebootHost, submitStart: SubmitStart): Promise<void> {
+  if (hostRebootPlanExpired(reboot, now)) return discardRebootPlan(client, origin.host_id);
   if (reboot.next_at !== undefined && now.getTime() < Date.parse(reboot.next_at)) return;
   // Prepare and settle advance the company revision, so only enqueue once earlier work has left the queue.
   if ((await client.query(`SELECT 1 FROM fleet_operations operation WHERE company_id=$1
@@ -54,7 +60,7 @@ async function reconcileBoot(client: DatabaseClient, { reboot, now, ...origin }:
       AND agent.host_id=$2 ORDER BY agent.tenant_id,agent.alias`, [origin.company_id, origin.host_id, reboot.detected_at]);
   const decision = nextHostRebootAgent(reboot, candidates.rows, now);
   if ('done' in decision) {
-    if (decision.done) await client.query("UPDATE fleet_host_identities SET report=report-'reboot' WHERE host_id=$1", [origin.host_id]);
+    if (decision.done) await discardRebootPlan(client, origin.host_id);
     return;
   }
   const { tenant_id, alias } = decision.target;

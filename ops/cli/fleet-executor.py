@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import signal
 import sys
@@ -102,6 +103,10 @@ def main() -> int:
             return 0
         from fleet_executor_templates import capabilities
         receipt = capabilities(policy)
+        if os.environ.get('CAUCE_FLEET_ENROLLED_CAPABILITIES') == '1' and 'start' in receipt['actions']:
+            import fleet_executor_policy
+            if hasattr(fleet_executor_policy, 'REBOOT_START_KEY'):
+                receipt['reboot_start'] = True
         if 'quota_environments' in policy:
             from quota_runtime import capabilities as quota_capabilities
             receipt['quota_environments'] = quota_capabilities(policy)

@@ -8,7 +8,7 @@ import signal
 import stat
 
 from cauce_container_base import ALIAS_RE, WIRE_ALIAS_RE, PermanentError, canonical_absolute, open_directory
-from cauce_container_proc import matched_fs_credentials, selected_environment
+from cauce_container_proc import matched_fs_credentials, proc_stat, selected_environment
 
 MAX_LEASE_BYTES = 1024
 INSTANCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,127}")
@@ -31,7 +31,7 @@ def assert_alias_quiescent(runtime_alias: str, wire_alias: str, state_directory:
             raise PermanentError("a residual process still carries this consumer alias and state")
 
 
-def lease_document(raw: bytes) -> None:
+def legacy_owner_pid(raw: bytes) -> int | None:
     def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
         document = dict(pairs)
         if len(document) != len(pairs):
@@ -50,6 +50,29 @@ def lease_document(raw: bytes) -> None:
     for field, pattern in (("boot_id", BOOT_ID_RE), ("starttime", STARTTIME_RE)):
         if field in document and (not isinstance(document[field], str) or pattern.fullmatch(document[field]) is None):
             raise PermanentError("consumer lease process identity is invalid")
+    return document["pid"] if document.keys() == {"pid", "instance_id"} else None
+
+
+def legacy_owner_is_stale(pid: int, mtime_ns: int) -> bool:
+    if pid > 0x7fff_ffff:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    try:
+        if proc_stat(pid)["state"] in ("Z", "X"):
+            return True
+    except (OSError, ValueError, PermanentError):
+        pass
+    try:
+        with open("/proc/stat", encoding="ascii") as stream:
+            boot = re.search(r"^btime[ \t]+([0-9]{1,20})$", stream.read(), re.MULTILINE)
+    except (OSError, UnicodeError):
+        return False
+    return boot is not None and mtime_ns < int(boot[1]) * 1_000_000_000
 
 
 def lease_identity(details: os.stat_result, uid: int, gid: int) -> tuple[int, ...]:
@@ -83,11 +106,14 @@ def retire_consumer_lease(state_fd: int, state_directory: str, runtime_alias: st
                 lease_fd = os.open(name, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state_fd)
             except FileNotFoundError:
                 return False
-        original = lease_identity(os.fstat(lease_fd), runtime_uid, runtime_gid)
+        metadata = os.fstat(lease_fd)
+        original = lease_identity(metadata, runtime_uid, runtime_gid)
         raw = os.pread(lease_fd, MAX_LEASE_BYTES + 1, 0)
         if len(raw) != original[6]:
             raise PermanentError("consumer lease changed while it was inspected")
-        lease_document(raw)
+        pid = legacy_owner_pid(raw)
+        if pid is not None and not legacy_owner_is_stale(pid, metadata.st_mtime_ns):
+            raise PermanentError("legacy consumer lease may still have a live owner")
         assert_alias_quiescent(runtime_alias, wire_alias, state_directory)
         previous_handler = signal.signal(signal.SIGIO, lease_break)
         try:

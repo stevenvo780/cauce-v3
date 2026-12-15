@@ -1,7 +1,12 @@
+import json
 import pathlib
+import runpy
 import sys
 import unittest
 import uuid
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'cli'))
 from fleet_executor_policy import SafeFailure, validate_payload  # noqa: E402
@@ -20,6 +25,20 @@ def payload(host, alias, kind='start'):
 
 
 class RebootStartTest(unittest.TestCase):
+    def test_enrolled_capability_comes_from_a_reboot_aware_policy(self):
+        executor = pathlib.Path(__file__).resolve().parents[1] / 'cli' / 'fleet-executor.py'
+        main = runpy.run_path(str(executor))['main']
+        arguments = [str(executor), '--policy', 'fixture.json', '--capabilities']
+        capability = {'available': True, 'actions': ['start'], 'placements': []}
+        for opted_in in ('0', '1'):
+            with self.subTest(opted_in=opted_in), StringIO() as output, redirect_stdout(output), \
+                    patch.dict('os.environ', {'CAUCE_FLEET_ENROLLED_CAPABILITIES': opted_in}), \
+                    patch.object(sys, 'argv', arguments), patch.dict(main.__globals__, {'load_policy': lambda _: {}}), \
+                    patch('fleet_executor_templates.capabilities', return_value=capability.copy()):
+                self.assertEqual(main(), 0)
+                expected = {**capability, 'reboot_start': True} if opted_in == '1' else capability
+                self.assertEqual(json.loads(output.getvalue()), expected)
+
     def test_accepts_exact_start_key_for_the_prepared_host_and_alias(self):
         operation = payload('h' * 64, 'a' * 64)
         self.assertIs(validate_payload(operation), operation)

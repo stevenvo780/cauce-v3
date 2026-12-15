@@ -13,7 +13,7 @@ const QuotaActions=z.array(QuotaAction).max(5)
 export const HostCapabilitiesSchema=z.object({resource:z.literal('host'),action:z.literal('capabilities'),schemaVersion:z.literal(1),
   executor_version:z.string().min(1).max(128),policy_sha256:z.string().regex(/^[a-f0-9]{64}$/u),
   fleet_executor:z.boolean(),quota_executor:z.boolean(),templates:z.array(Template).max(100),agent_recovery:z.boolean().optional(),boot_id:BootIdSchema.optional(),
-  space_backup:z.boolean().optional(),execution_scope:z.literal('backups').optional(),
+  space_backup:z.boolean().optional(),execution_scope:z.literal('backups').optional(),reboot_start:z.boolean().optional(),
   agent_recovery_preflight:z.boolean().optional(),
   quota_providers:z.array(QuotaProvider).max(6).default([]),
   quota_provider_actions:z.partialRecord(QuotaProvider,QuotaActions).default({}),
@@ -23,6 +23,7 @@ export const HostCapabilitiesSchema=z.object({resource:z.literal('host'),action:
     &&value.templates.length===0&&!value.agent_recovery&&!value.agent_recovery_preflight&&value.quota_providers.length===0
     &&Object.keys(value.quota_provider_actions).length===0&&Object.keys(value.quota_provider_unavailable??{}).length===0)
   .refine(value=>new Set(value.templates.map(template=>template.template_id)).size===value.templates.length)
+  .refine(value=>!value.reboot_start||value.fleet_executor)
   .refine(value=>new Set(value.quota_providers).size===value.quota_providers.length)
   .refine(value=>Object.keys(value.quota_provider_actions).every(provider=>value.quota_providers.some(candidate=>candidate===provider)))
   .refine(value=>Object.entries(value.quota_provider_unavailable??{}).every(([provider,reasons])=>

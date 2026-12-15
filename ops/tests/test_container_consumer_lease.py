@@ -60,7 +60,9 @@ class ConsumerLeaseTests(unittest.TestCase):
         self.state_fd = os.open(self.state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         self.addCleanup(os.close, self.state_fd)
         self.path = self.state / ".consumer-visible_alias.lock"
-        self.body = json.dumps({"pid": os.getpid(), "instance_id": "owned-instance"}).encode() + b"\n"
+        with subprocess.Popen([sys.executable, "-I", "-c", "pass"]) as dead:
+            dead.wait(timeout=3)
+        self.body = json.dumps({"pid": dead.pid, "instance_id": "owned-instance"}).encode() + b"\n"
         self.process_scan = mock.patch.object(LEASE, "assert_alias_quiescent")
         self.scan = self.process_scan.start()
         self.addCleanup(self.process_scan.stop)
@@ -75,12 +77,33 @@ class ConsumerLeaseTests(unittest.TestCase):
         return LEASE.retire_consumer_lease(self.state_fd, str(self.state), "physical-runtime", "visible_alias",
                                            self.uid, self.gid)
 
-    def test_absence_is_idempotent_and_closed_legacy_does_not_use_pid_liveness(self):
+    def test_absence_is_idempotent_and_dead_legacy_owner_can_be_retired(self):
         self.assertFalse(self.retire())
         self.write()
         self.assertTrue(self.retire())
         self.assertFalse(self.path.exists())
         self.assertFalse(self.retire())
+
+    def test_live_legacy_owner_from_current_boot_is_preserved_without_an_open_descriptor(self):
+        with child_process("import sys; print('ready',flush=True); sys.stdin.read()") as child:
+            body = json.dumps({"pid": child.pid, "instance_id": "owned-instance"}).encode()
+            self.write(body)
+            with self.assertRaises(PermanentError):
+                self.retire()
+            self.assertEqual(self.path.read_bytes(), body)
+
+    def test_legacy_pid_recycled_after_reboot_can_be_retired(self):
+        boot = next(int(line.split()[1]) for line in pathlib.Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        body = json.dumps({"pid": os.getpid(), "instance_id": "owned-instance"}).encode()
+        self.write(body)
+        os.utime(self.path, (boot, boot))
+        with self.assertRaises(PermanentError):
+            self.retire()
+        self.assertEqual(self.path.read_bytes(), body)
+        os.utime(self.path, (boot - 1, boot - 1))
+        self.assertTrue(self.retire())
+        self.assertFalse(self.path.exists())
 
     def test_current_record_still_requires_exclusive_kernel_proof(self):
         self.write(json.dumps({"pid": os.getpid(), "instance_id": "owned-instance", "starttime": "2780",

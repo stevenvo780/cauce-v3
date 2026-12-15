@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { BootIdSchema, sha256Hex, type FleetOperationRequest } from '@cauce/protocol';
 import type { DatabaseClient } from '../db.js';
 import { HostId } from '../host-enrollment-contracts.js';
+import { hostRebootPlanExpired, type HostRebootPlan } from '../host-reboot-report.js';
 import { FleetOperationError, type FleetOperationRow } from './fleet-operation-contracts.js';
 
 export const HOST_REBOOT_ACTOR = 'system:host-reboot';
@@ -45,6 +46,7 @@ const activeBootPlacement = `FROM agents agent JOIN tenants tenant ON tenant.id=
   JOIN companies company ON company.id=tenant.company_id
   WHERE agent.tenant_id=$1 AND agent.alias=$2 AND host.company_id=$3 AND host.host_id=$4
     AND identity.enrollment_id=$5 AND identity.report->>'boot_id'=$6
+    AND identity.capabilities->>'boot_id'=$6 AND identity.capabilities->'reboot_start'='true'::jsonb
     AND identity.enabled AND host.enabled AND company.enabled AND company.retired_at IS NULL
     AND enrollment.state='enrolled' AND agent.retired_at IS NULL AND agent.purged_at IS NULL`;
 
@@ -53,11 +55,13 @@ export async function assertHostRebootSubmission(client: DatabaseClient, origin:
   if (!Origin.safeParse(origin).success || request.kind !== 'start' || tenant !== request.target.tenant_id
       || alias !== HOST_REBOOT_ALIAS || subject !== HOST_REBOOT_ACTOR
       || request.idempotency_key !== hostRebootKey(origin, request.target.alias)) denied();
-  const active = await client.query(`SELECT 1 ${activeBootPlacement}
+  const active = (await client.query<{ reboot: HostRebootPlan; now: Date }>(`SELECT identity.report->'reboot' AS reboot,
+    clock_timestamp() AS now ${activeBootPlacement} AND identity.report ? 'reboot'
+    AND identity.capabilities_seen_at>clock_timestamp()-interval '120 seconds'
     AND agent.enabled AND agent.lifecycle_state IN ('ready','verifying')
     AND NOT EXISTS (SELECT 1 FROM connection_leases WHERE tenant_id=$1 AND alias=$2 AND lease_until>clock_timestamp())`,
-  [tenant, request.target.alias, origin.company_id, origin.host_id, origin.enrollment_id, origin.boot_id]);
-  if (active.rowCount !== 1) denied();
+  [tenant, request.target.alias, origin.company_id, origin.host_id, origin.enrollment_id, origin.boot_id])).rows[0];
+  if (!active || hostRebootPlanExpired(active.reboot, active.now)) denied();
 }
 
 export async function assertHostRebootOperation(client: DatabaseClient, row: FleetOperationRow, allowStale: boolean): Promise<void> {
