@@ -53,6 +53,17 @@ class SpaceTurnTemporaryTests(unittest.TestCase):
             actual = identity.authenticated_identity(packet)
         self.assertEqual(actual, packet['identity'], identity.last_probe_failure())
 
+    def test_native_claude_uses_state_tmp_only_when_system_tmp_is_unwritable(self):
+        packet = {
+            'agent': {'home_directory': str(self.root), 'state_directory': str(self.root),
+                      'runtime_mode': 'native', 'harness_id': 'claude'},
+            'profile_binding': {'provider': 'claude', 'path': str(self.root / 'profile')},
+        }
+        command = [sys.executable, '-c', 'import os; print(os.environ.get("TMPDIR", ""))']
+        for writable, expected in ((False, str(self.root)), (True, '')):
+            with self.subTest(writable=writable), mock.patch.object(identity.os, 'access', return_value=writable):
+                self.assertEqual(identity.command_output(command, packet).decode().strip(), expected)
+
     def test_resolution_and_preparation_reject_noncanonical_state_paths(self):
         for state in ('relative', '/', str(self.root) + '/state/', str(self.root) + '//state',
                       str(self.root) + '/./state', str(self.root) + '/state/../other'):
