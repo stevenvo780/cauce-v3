@@ -5,7 +5,7 @@ import { lockFleetRevision, recordFleetEvent } from './fleet-operation-authority
 import { FleetOperationError, publicFleetOperation, type FleetOperationClaim, type FleetOperationRow } from './fleet-operation-contracts.js';
 import { fleetReplacementCommit } from './fleet-operation-retirement.js';
 import { assertFleetOperationAuthority, loadFleetOrigin } from './fleet-operation-human.js';
-import { FLEET_MAINTENANCE_DEFERRED, cancelStaleMaintenance } from './fleet-operation-maintenance.js';
+import { FLEET_MAINTENANCE_CLAIM_ALLOWED, FLEET_MAINTENANCE_DEFERRED, cancelStaleMaintenance } from './fleet-operation-maintenance.js';
 import { fleetRollbackIntent } from './fleet-operation-rollback-intent.js';
 
 function leaseParameters(worker: string, host: string, leaseMs: number): void {
@@ -47,6 +47,7 @@ export abstract class FleetOperationClaims {
             AND (operation.lease_expires_at IS NULL OR operation.lease_expires_at<=now())
             AND NOT EXISTS (SELECT 1 FROM fleet_operations other WHERE other.id<>operation.id
               AND other.company_id=operation.company_id AND other.worker_id IS NOT NULL)
+            AND ${FLEET_MAINTENANCE_CLAIM_ALLOWED}
             AND (operation.cancel_requested OR operation.status='cancelling' OR NOT ${FLEET_MAINTENANCE_DEFERRED})
             AND NOT EXISTS (SELECT 1 FROM (
               SELECT count(*) AS failures, max(failure.created_at) AS last_failure FROM fleet_operation_events failure
