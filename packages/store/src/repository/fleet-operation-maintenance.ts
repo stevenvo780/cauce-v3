@@ -14,24 +14,30 @@ type MaintenanceOrigin = z.infer<typeof Origin>;
 export type HostMaintenanceIdentity = z.infer<typeof Identity>;
 export type MaintenanceDeferReason = 'pending_deliveries' | 'provider_login' | 'composer_busy' | 'turn_active' | 'tui_unreadable' | 'preflight_unavailable';
 export const FLEET_MAINTENANCE_AUTH_TIMEOUT_MS = 30 * 60_000;
-export const FLEET_MAINTENANCE_DEFERRED = `EXISTS (SELECT 1 FROM (SELECT metadata->'maintenance_deferred'->>'retry_at' AS retry_at
-  FROM fleet_operation_events WHERE operation_id=operation.id AND event='renewed'
-    AND metadata ? 'maintenance_deferred' ORDER BY id DESC LIMIT 1) deferred
-  WHERE deferred.retry_at::timestamptz>clock_timestamp())`;
+export function fleetMaintenanceDeferred(alias: 'operation' | 'candidate'): string {
+  return `EXISTS (SELECT 1 FROM (SELECT metadata->'maintenance_deferred'->>'retry_at' AS retry_at
+    FROM fleet_operation_events WHERE operation_id=${alias}.id AND event='renewed'
+      AND metadata ? 'maintenance_deferred' ORDER BY id DESC LIMIT 1) deferred
+    WHERE deferred.retry_at::timestamptz>statement_timestamp())`;
+}
+export const FLEET_MAINTENANCE_DEFERRED = fleetMaintenanceDeferred('operation');
 function queuedOriginSql(alias: 'operation' | 'candidate'): string {
   return `SELECT metadata FROM fleet_operation_events WHERE operation_id=${alias}.id AND event='queued' ORDER BY id LIMIT 1`;
 }
-function activeHostMaintenanceSql(company: string, host: string): string {
+function activeHostMaintenanceSql(company: string, host: string, eligible = 'true'): string {
   return `FROM fleet_operations candidate JOIN LATERAL (${queuedOriginSql('candidate')}) origin ON true
     WHERE candidate.company_id=${company} AND candidate.executor_host=${host} AND candidate.kind='update'
       AND candidate.status IN ('queued','running','awaiting_auth','cancelling')
       AND origin.metadata->>'actor_subject' LIKE 'host:%'
+      AND (candidate.worker_id IS NOT NULL OR candidate.status='awaiting_auth' OR (${eligible}))
     ORDER BY (candidate.worker_id IS NOT NULL) DESC, (candidate.status='cancelling') DESC,
       (candidate.desired_revision IS NOT NULL) DESC, candidate.created_at, candidate.id`;
 }
-export const FLEET_MAINTENANCE_CLAIM_ALLOWED = `(NOT EXISTS (
-  SELECT 1 FROM (${queuedOriginSql('operation')}) origin WHERE origin.metadata->>'actor_subject' LIKE 'host:%'
-) OR operation.id=(SELECT candidate.id ${activeHostMaintenanceSql('operation.company_id', 'operation.executor_host')} LIMIT 1))`;
+export function fleetMaintenanceClaimAllowed(eligible: string): string {
+  return `(NOT EXISTS (
+    SELECT 1 FROM (${queuedOriginSql('operation')}) origin WHERE origin.metadata->>'actor_subject' LIKE 'host:%'
+  ) OR operation.id=(SELECT candidate.id ${activeHostMaintenanceSql('operation.company_id', 'operation.executor_host', eligible)} LIMIT 1))`;
+}
 export class MaintenanceDeferredError extends FleetOperationError {
   constructor(readonly reason: MaintenanceDeferReason) {
     super('conflict', `host maintenance deferred: ${reason}`);

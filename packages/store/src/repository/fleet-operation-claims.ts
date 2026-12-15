@@ -5,8 +5,8 @@ import { lockFleetRevision, recordFleetEvent } from './fleet-operation-authority
 import { FleetOperationError, publicFleetOperation, type FleetOperationClaim, type FleetOperationRow } from './fleet-operation-contracts.js';
 import { fleetReplacementCommit } from './fleet-operation-retirement.js';
 import { assertFleetOperationAuthority, loadFleetOrigin } from './fleet-operation-human.js';
-import { FLEET_MAINTENANCE_AUTH_TIMEOUT_MS, FLEET_MAINTENANCE_CLAIM_ALLOWED, FLEET_MAINTENANCE_DEFERRED,
-  cancelStaleMaintenance, expireMaintenanceAuth } from './fleet-operation-maintenance.js';
+import { FLEET_MAINTENANCE_AUTH_TIMEOUT_MS, cancelStaleMaintenance, expireMaintenanceAuth,
+  fleetMaintenanceClaimAllowed, fleetMaintenanceDeferred } from './fleet-operation-maintenance.js';
 import { fleetRollbackIntent } from './fleet-operation-rollback-intent.js';
 
 function leaseParameters(worker: string, host: string, leaseMs: number): void {
@@ -19,6 +19,17 @@ function leaseParameters(worker: string, host: string, leaseMs: number): void {
 // claimable set); cancel, resume and any completed step are markers that make the operation claimable at once.
 export const FLEET_COMPENSATION_BACKOFF_BASE_MS = 5_000;
 export const FLEET_COMPENSATION_BACKOFF_CAP_MS = 300_000;
+function claimReady(alias: 'operation' | 'candidate'): string {
+  return `(${alias}.cancel_requested OR ${alias}.status='cancelling' OR NOT ${fleetMaintenanceDeferred(alias)})
+    AND NOT EXISTS (SELECT 1 FROM (
+      SELECT count(*) AS failures, max(failure.created_at) AS last_failure FROM fleet_operation_events failure
+       WHERE failure.operation_id=${alias}.id AND failure.event='failed'
+         AND (failure.metadata->>'compensation'='true' OR failure.metadata->>'retirement'='true')
+         AND failure.id>COALESCE((SELECT max(marker.id) FROM fleet_operation_events marker WHERE marker.operation_id=${alias}.id
+           AND marker.event IN ('cancel_requested','resumed','step_completed','succeeded')),0)) backoff
+      WHERE backoff.failures>0 AND backoff.last_failure
+        +LEAST($2::double precision*power(2,backoff.failures-1),$3::double precision)*interval '1 millisecond'>statement_timestamp())`;
+}
 /** A claim renews its lease at most this long after its last durable progress (claim, step start or step receipt). */
 export const FLEET_STEP_MAX_MS = 30 * 60_000;
 export abstract class FleetOperationClaims {
@@ -53,16 +64,8 @@ export abstract class FleetOperationClaims {
             AND (operation.lease_expires_at IS NULL OR operation.lease_expires_at<=now())
             AND NOT EXISTS (SELECT 1 FROM fleet_operations other WHERE other.id<>operation.id
               AND other.company_id=operation.company_id AND other.worker_id IS NOT NULL)
-            AND ${FLEET_MAINTENANCE_CLAIM_ALLOWED}
-            AND (operation.cancel_requested OR operation.status='cancelling' OR NOT ${FLEET_MAINTENANCE_DEFERRED})
-            AND NOT EXISTS (SELECT 1 FROM (
-              SELECT count(*) AS failures, max(failure.created_at) AS last_failure FROM fleet_operation_events failure
-               WHERE failure.operation_id=operation.id AND failure.event='failed'
-                 AND (failure.metadata->>'compensation'='true' OR failure.metadata->>'retirement'='true')
-                 AND failure.id>COALESCE((SELECT max(marker.id) FROM fleet_operation_events marker WHERE marker.operation_id=operation.id
-                   AND marker.event IN ('cancel_requested','resumed','step_completed','succeeded')),0)) backoff
-              WHERE backoff.failures>0 AND backoff.last_failure
-                +LEAST($2::double precision*power(2,backoff.failures-1),$3::double precision)*interval '1 millisecond'>clock_timestamp())
+            AND ${claimReady('operation')}
+            AND ${fleetMaintenanceClaimAllowed(claimReady('candidate'))}
           ORDER BY operation.created_at,operation.id LIMIT 1 FOR UPDATE OF operation SKIP LOCKED`,
         [host, FLEET_COMPENSATION_BACKOFF_BASE_MS, FLEET_COMPENSATION_BACKOFF_CAP_MS, companyId ?? null])).rows[0];
       if (!row) return null;

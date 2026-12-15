@@ -189,27 +189,38 @@ describe('durable host maintenance', () => {
       .toEqual([{ resource: 'agent', tenant_id: 'Steven', alias: 'next_agent' }]);
     expect((await claim()).operation.expected_revision).toBe(first.operation.expected_revision);
   });
-  it.each(['awaiting_auth', 'cancelling'] as const)('holds a legacy queue on its host while the prepared update is %s', async state => {
+  it('holds a legacy queue on its host while the prepared update is awaiting authentication', async () => {
     await enqueue();
     const first = await claim();
     const { operation: waiting, revision } = await awaitProviderAuth(first);
     await ageAuthWait(waiting.id, 29);
-    if (state === 'cancelling') {
-      await repository.cancel('Steven', 'maintenance_operator', first.operation.id, waiting.version, subject);
-      const cleanup = await claim();
-      expect(cleanup.operation.status).toBe('cancelling');
-      await repository.fail(cleanup, { code: 'STEP_FAILED', retryable: true });
-    }
     await seedAgent('next_agent');
     await seedLegacyMaintenance('next_agent', revision);
     expect(await repository.claim('another-worker', identity.host_id)).toBeNull();
-    expect((await enqueue()).operations).toMatchObject([{ id: first.operation.id, status: state }]);
+    expect((await enqueue()).operations).toMatchObject([{ id: first.operation.id, status: 'awaiting_auth' }]);
 
     const other = await seedHost('maintenance-other-host');
     await seedAgent('other_agent', other.host_id);
     const independent = (await enqueue(other)).operations[0];
     expect(independent?.target).toEqual({ resource: 'agent', tenant_id: 'Steven', alias: 'other_agent' });
     expect((await repository.claim('other-host-worker', other.host_id))?.operation.id).toBe(independent?.id);
+  });
+  it.each(['deferral', 'compensation backoff'] as const)('passes the host turn to the next eligible update during %s', async reason => {
+    await enqueue();
+    const first = await claim();
+    const prepared = reason === 'compensation backoff' ? await awaitProviderAuth(first) : undefined;
+    await seedAgent('next_agent');
+    await seedLegacyMaintenance('next_agent', prepared?.revision ?? first.operation.expected_revision);
+    if (!prepared) {
+      await repository.deferMaintenance(first, 'composer_busy');
+    } else {
+      await repository.cancel('Steven', 'maintenance_operator', first.operation.id, prepared.operation.version, subject);
+      const cleanup = await claim();
+      expect(cleanup.operation).toMatchObject({ id: first.operation.id, status: 'cancelling' });
+      expect(await repository.claim('another-worker', identity.host_id)).toBeNull();
+      await repository.fail(cleanup, { code: 'STEP_FAILED', retryable: true });
+    }
+    expect((await claim()).operation.target).toMatchObject({ alias: 'next_agent' });
   });
   it('expires an old authentication wait and releases the host after compensation', async () => {
     await enqueue();
