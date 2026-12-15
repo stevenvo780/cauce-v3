@@ -53,3 +53,7 @@ class RebootStartTest(unittest.TestCase):
         for operation in (wrong_host, wrong_alias, missing_scope, payload('host', 'worker', 'stop')):
             with self.subTest(operation=operation), self.assertRaises(SafeFailure):
                 validate_payload(operation)
+
+
+if __name__ == '__main__':
+    unittest.main()
