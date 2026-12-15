@@ -13,6 +13,10 @@ const Origin = Identity.omit({ company_id: true }).extend({ release_sha256: Hash
 type MaintenanceOrigin = z.infer<typeof Origin>;
 export type HostMaintenanceIdentity = z.infer<typeof Identity>;
 export type MaintenanceDeferReason = 'pending_deliveries' | 'provider_login' | 'composer_busy' | 'turn_active' | 'tui_unreadable' | 'preflight_unavailable';
+export const FLEET_MAINTENANCE_DEFERRED = `EXISTS (SELECT 1 FROM (SELECT metadata->'maintenance_deferred'->>'retry_at' AS retry_at
+  FROM fleet_operation_events WHERE operation_id=operation.id AND event='renewed'
+    AND metadata ? 'maintenance_deferred' ORDER BY id DESC LIMIT 1) deferred
+  WHERE deferred.retry_at::timestamptz>clock_timestamp())`;
 export const HOST_MAINTENANCE_BATCH_SIZE = 32;
 export class MaintenanceDeferredError extends FleetOperationError {
   constructor(readonly reason: MaintenanceDeferReason) {
@@ -192,6 +196,8 @@ export async function enqueueHostMaintenance(client: DatabaseClient, identity: H
   if (!Hash.safeParse(releaseSha256).success) throw new FleetOperationError('invalid_input', 'maintenance release digest is invalid');
   const revision = await lockFleetRevision(client, undefined, identity.company_id);
   await assertIdentity(client, identity);
+  if ((await client.query(`SELECT 1 FROM fleet_host_identities WHERE host_id=$1 AND company_id=$2 AND report ? 'reboot'`,
+    [identity.host_id, identity.company_id])).rowCount) return { operations: [] };
   const targets = (await client.query<{ tenant_id: string; alias: string }>(`SELECT agent.tenant_id,agent.alias FROM agents agent
     JOIN tenants tenant ON tenant.id=agent.tenant_id WHERE tenant.company_id=$1 AND tenant.enabled AND tenant.retired_at IS NULL
       AND agent.host_id=$2 AND agent.runtime_mode='container' AND agent.enabled AND agent.lifecycle_state='ready' AND agent.model_id IS NOT NULL

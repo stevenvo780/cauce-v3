@@ -4,6 +4,7 @@ import { lockCompanyAuthority, type CompanyAuthority } from './company-authority
 import { withTransaction, type DatabaseClient, type DatabasePool } from './db.js';
 import { StoreError } from './repository/errors.js';
 import type { CompanyAuthoritySource } from './repository/fleet-hosts.js';
+import { nextHostBootReport, type HostBootReport } from './host-reboot-report.js';
 import { HostClaimSchema, HostHeartbeatSchema, HostInvitationSchema, HostSetupArtifactRequestSchema, HostSetupRequestSchema, SignedHostRequestSchema,
   hostEnrollmentMessage, hostKeyFingerprint, hostRequestMessage, verifyHostProof, type HostEnrollmentReceipt, type HostInvitation,
   type HostSetupArtifactRequest, type HostSetupScope } from './host-enrollment-contracts.js';
@@ -148,10 +149,17 @@ export class HostEnrollmentRepository {
       return { enrollment_id: enrollmentId, state: 'revoked' };
     });
   }
-  async heartbeat(host: string,value: unknown,admit?: (host: string) => void): Promise<{ host_id: string; company_id: string; accepted: true }> {
+  async heartbeat(host: string,value: unknown,admit?: (host: string) => void, reconcileReboots = false): Promise<{ host_id: string; company_id: string; accepted: true }> {
     const packet = HostHeartbeatSchema.parse(value);
     return this.request(host,'POST',`/v3/fleet/hosts/${host}/heartbeat`,packet,async (client,identity) => {
-      await client.query('UPDATE fleet_host_identities SET report=$2::jsonb,last_seen_at=now() WHERE host_id=$1',[host,JSON.stringify(packet.payload)]);
+      const previous = (await client.query<{ report: HostBootReport; now: Date }>(
+        'SELECT report,clock_timestamp() AS now FROM fleet_host_identities WHERE host_id=$1', [host])).rows[0];
+      if (!previous) throw new StoreError('forbidden', 'host report identity is unavailable');
+      const observation = nextHostBootReport(previous.report, packet.payload.boot_id, packet.issued_at, previous.now, reconcileReboots);
+      if (observation === previous.report) return { ...identity,accepted:true };
+      const { boot_id: _bootId, ...payload } = packet.payload;
+      await client.query('UPDATE fleet_host_identities SET report=$2::jsonb,last_seen_at=now() WHERE host_id=$1',
+        [host,JSON.stringify({ ...payload, ...observation })]);
       await client.query("UPDATE fleet_hosts SET controller_status='reachable',controller_seen_at=now() WHERE host_id=$1",[host]);
       return { ...identity,accepted:true };
     },admit);

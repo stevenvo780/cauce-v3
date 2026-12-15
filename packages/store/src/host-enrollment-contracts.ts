@@ -1,5 +1,6 @@
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { z } from 'zod';
+import { BootIdSchema } from '@cauce/protocol';
 import type { ExtensionsAllowed } from '@cauce/protocol';
 import { COMPANY_ID_PATTERN } from './company-authority.js';
 import { StoreError } from './repository/errors.js';
@@ -11,7 +12,7 @@ export const HostInvitationSchema = z.object({ host_id: HostId, display_name: z.
   notes: z.string().trim().max(2000).default('') }).strict();
 export const HostClaimSchema = z.object({ invitation_token: Hex, public_key: Base64, proof: Base64 }).strict();
 export const HostReportSchema = z.object({ cli_version: z.string().min(1).max(128), platform: z.string().min(1).max(128),
-  docker_version: z.string().min(1).max(128).nullable(), status: z.literal('reachable') }).strict();
+  docker_version: z.string().min(1).max(128).nullable(), status: z.literal('reachable'), boot_id: BootIdSchema.optional() }).strict();
 export const SignedHostRequestSchema = z.object({ company_id: HostId, host_id: HostId,
   issued_at: z.number().int().positive(), nonce: Hex, payload: z.record(z.string(),z.unknown()), proof: Base64 }).strict();
 export const HostHeartbeatSchema = SignedHostRequestSchema.extend({payload:HostReportSchema});

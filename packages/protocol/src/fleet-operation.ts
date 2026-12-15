@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { RESERVED_ALIAS_MESSAGE, isReservedAlias } from './patterns.js';
+import { ALIAS_PATTERN, RESERVED_ALIAS_MESSAGE, isReservedAlias } from './patterns.js';
 import { AliasSchema, TenantSchema, Sha256HexSchema } from './schemas/core.js';
 import { ConfigurationDependencySchema } from './configuration-identity.js';
 import {
@@ -54,6 +54,12 @@ const RequestBase = {
   expected_revision: z.number().int().nonnegative(),
   idempotency_key: z.string().min(8).max(128).regex(/^[a-zA-Z0-9_-]+$/),
 };
+export const BootIdSchema = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u);
+const HostRebootKey = z.string().max(173).refine(value => {
+  const [prefix, host, boot, alias, ...remaining] = value.split(':');
+  return prefix === 'reboot' && remaining.length === 0 && IdentifierSchema.safeParse(host).success
+    && BootIdSchema.safeParse(boot).success && alias !== undefined && ALIAS_PATTERN.test(alias);
+});
 export const FleetRecoveryIdentitySchema = z.object({
   generation: Sha256HexSchema, container_id: Sha256HexSchema, writer_instance_id: z.uuid(),
 }).strict();
@@ -69,7 +75,9 @@ export const FleetOperationRequestSchema = z.union([
       if (isReservedAlias(request.target.alias)) context.addIssue({ code: 'custom', path: ['target', 'alias'], message: RESERVED_ALIAS_MESSAGE });
       if (isReservedAlias(request.parameters.runtime_key)) context.addIssue({ code: 'custom', path: ['parameters', 'runtime_key'], message: RESERVED_ALIAS_MESSAGE });
     }),
-  z.object({ ...RequestBase, kind: z.enum(['start', 'stop']), target: AgentTargetSchema, parameters: z.object({}).strict() }).strict(),
+  z.object({ ...RequestBase, idempotency_key: z.union([RequestBase.idempotency_key, HostRebootKey]),
+    kind: z.enum(['start', 'stop']), target: AgentTargetSchema, parameters: z.object({}).strict() }).strict()
+    .refine(request => request.kind === 'start' || !request.idempotency_key.startsWith('reboot:')),
   z.object({ ...RequestBase, kind: z.enum(['retire', 'restore', 'purge']), target: FleetTargetSchema,
     parameters: z.object({ confirm_alias: z.string().optional() }).strict() }).strict(),
   z.object({ ...RequestBase, kind: z.literal('recover'), target: AgentTargetSchema, parameters: FleetRecoveryParametersSchema }).strict(),

@@ -10,6 +10,7 @@ import { isFleetRecoveryProbe, prepareFleetRecovery, restoreFleetRecovery } from
 import { preparedState } from './fleet-operation-state.js';
 import { grantCreatorTerminalAccess } from '../terminal-grants.js';
 import { assertHostMaintenanceAuthority, isMaintenanceOperation } from './fleet-operation-maintenance.js';
+import { lockHostRebootConnection } from './fleet-operation-host-reboot.js';
 export { admitFleetAgent } from './fleet-operation-admission.js';
 
 export async function fleetAgentTargets(client: DatabaseClient, row: FleetOperationRow): Promise<FencedFleetTarget[]> {
@@ -115,6 +116,7 @@ export async function prepareFleetDesired(
   if (!validated.preview.can_apply) throw new FleetOperationError('conflict', 'target still has durable dependencies');
   const targets = await fleetAgentTargets(client, row);
   if (row.kind === 'recover') { await prepareFleetRecovery(client, row); return targets; }
+  await lockHostRebootConnection(client, row);
   await fenceFleetAgents(client, targets);
   if (row.kind === 'create' || row.kind === 'update') await prepareAgentDesired(client, row);
   else await prepareFleetTransition(client, row);

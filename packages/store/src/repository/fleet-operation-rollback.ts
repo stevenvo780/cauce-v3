@@ -5,6 +5,7 @@ import { canRestoreFleetUpdate } from './fleet-operation-compensation.js';
 import { lockFleetClaim, preparedState, saveFleetState } from './fleet-operation-state.js';
 import { isFleetRecoveryProbe } from './fleet-operation-recovery.js';
 import { isMaintenanceOperation } from './fleet-operation-maintenance.js';
+import { HOST_REBOOT_ACTOR } from './fleet-operation-host-reboot.js';
 import { fleetRollbackIntent, type FleetRollbackIntent } from './fleet-operation-rollback-intent.js';
 import { assertFleetReplacementCommitBinding, fleetReplacementCommit } from './fleet-operation-retirement.js';
 export { fleetRollbackIntent, fleetRollbackCompleted, fleetCompensationExhausted, type FleetRollbackIntent } from './fleet-operation-rollback-intent.js';
@@ -50,6 +51,7 @@ export async function recordFleetFailure(client: DatabaseClient, claim: FleetOpe
   }
   if (row.target.resource === 'agent' && !isFleetRecoveryProbe(row.request)
       && (!isMaintenanceOperation(row) || row.desired_revision !== null)
+      && (row.actor_subject !== HOST_REBOOT_ACTOR || row.desired_revision !== null)
       && (row.kind !== 'recover' || row.desired_revision !== null)) await client.query(`UPDATE agents SET enabled=CASE WHEN $3 THEN enabled ELSE false END,lifecycle_state=CASE
     WHEN retired_at IS NULL THEN 'failed' ELSE 'retiring' END,updated_at=clock_timestamp() WHERE tenant_id=$1 AND alias=$2 AND purged_at IS NULL`,
   [row.target.tenant_id, row.target.alias, wasCancelling || requestsRollback]);

@@ -33,6 +33,7 @@ import { HostCapabilityRegistry } from './fleet/host-channel.capabilities.js';
 import { configuredHostSetup, type HostSetupPackager } from './fleet/host-setup.js';
 import { createCompanyFleetCapabilitySource } from './fleet/host-capability-source.js';
 import { configuredFleetGateway } from './fleet/gateway-config.js';
+import { startHostRebootReconciler } from './fleet/host-reboot.js';
 import { AgentProviderAuthBroker } from './fleet/agent-provider-auth-broker.js';
 import { registerAgentProviderAuthHostRoute } from './fleet/agent-provider-auth-route.js';
 import { configuredSignedFleetAuthority } from './fleet/authority/gateway-config.js';
@@ -210,6 +211,7 @@ export interface GatewayOptions {
   spaceBackups?: SpaceBackupStorage;
   quotaEnvironments?: QuotaEnvironmentOptions;
   fleetOperationsRepository?: FleetOperationsRepositoryBinding;
+  reconcileFleetHostReboots?: () => Promise<void>;
   fleetCapability?: import('@cauce/protocol').FleetCapability;
   hostCapabilityRegistry?: HostCapabilityRegistry;
   hostSetup?: HostSetupPackager;
@@ -380,6 +382,12 @@ export async function buildGateway(options: GatewayOptions): Promise<FastifyInst
   // Plan limits apply only while billing is configured: with billing off a new company could neither pay nor create agents.
   let billingSettings: BillingSettings | undefined;
   if (options.authProvider instanceof PasswordAuthProvider) {
+    const reconcile = options.reconcileFleetHostReboots ?? configuredFleet?.reconcileFleetHostReboots;
+    if (reconcile !== undefined) {
+      let stop: (() => Promise<void>) | undefined;
+      app.addHook('onReady', async () => { stop = startHostRebootReconciler(reconcile, message => { app.log.error(message); }); });
+      app.addHook('onClose', async () => { await stop?.(); });
+    }
     options.authProvider.useCompanyAuthority(new PostgresConsoleCompanyAuthority(options.pool));
     registerPasswordAuth(app, options.authProvider);
     registerDeviceAuthorization(app, options.authProvider, options.pool, options.consoleOrigins);
@@ -388,7 +396,7 @@ export async function buildGateway(options: GatewayOptions): Promise<FastifyInst
     registerCompanyOfficeRoutes(app, options.authProvider, options.pool);
     registerHostEnrollmentRoutes(app, options.authProvider, options.pool,
       options.fleetCapability?.available ? options.fleetCapability.placements.map(host => host.host_id) : [],
-      hostSetup);
+      hostSetup, reconcile !== undefined);
     registerHostChannelRoutes(app, options.pool, { backupOnlyHost });
     if (quotaAuthentication) registerQuotaAuthHostRoute(app, options.pool, quotaAuthentication, backupOnlyHost);
     if (agentAuthentication) registerAgentProviderAuthHostRoute(app, options.pool, agentAuthentication, backupOnlyHost);

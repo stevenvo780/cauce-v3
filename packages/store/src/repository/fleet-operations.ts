@@ -11,6 +11,7 @@ import type { CompanyAuthoritySource } from './fleet-hosts.js';
 import { fleetCompensationExhausted, fleetRollbackCompleted, fleetRollbackIntent } from './fleet-operation-rollback-intent.js';
 import { fleetReplacementCommit } from './fleet-operation-retirement.js';
 import { preemptUnpreparedMaintenance } from './fleet-operation-maintenance.js';
+import { assertHostRebootSubmission, hostRebootStorageKey, type HostRebootOrigin } from './fleet-operation-host-reboot.js';
 
 /** Runs inside the enqueue transaction, under the fleet lock, before the operation row exists. */
 export type FleetEnqueueAdmission = (client: DatabaseClient, company: string, request: FleetOperationRequest) => Promise<void>;
@@ -20,7 +21,8 @@ export class FleetOperationsRepository extends FleetOperationExecution {
   protected readonly coordinatorEnabled: boolean;
   protected readonly coordinatorHosts: readonly string[] | undefined;
   constructor(pool: DatabasePool, private readonly options: { controllerHost?: string; coordinatorEnabled?: boolean; coordinatorHosts?: readonly string[];
-    transactionClient?: DatabaseClient; authorityScope?: FleetAuthorityScope; stepMaxMs?: number; admission?: FleetEnqueueAdmission } = {}) {
+    transactionClient?: DatabaseClient; authorityScope?: FleetAuthorityScope; stepMaxMs?: number; admission?: FleetEnqueueAdmission;
+    hostReboot?: HostRebootOrigin } = {}) {
     super(pool, options.transactionClient, options.stepMaxMs); this.controllerHost = options.controllerHost; this.coordinatorEnabled = options.coordinatorEnabled === true;
     this.coordinatorHosts = options.coordinatorHosts === undefined ? undefined : Object.freeze([...options.coordinatorHosts]);
   }
@@ -36,12 +38,23 @@ export class FleetOperationsRepository extends FleetOperationExecution {
   withAdmission(admission: FleetEnqueueAdmission): FleetOperationsRepository {
     return new FleetOperationsRepository(this.pool, { ...this.options, admission });
   }
+  forHostReboot(origin: HostRebootOrigin): FleetOperationsRepository {
+    return new FleetOperationsRepository(this.pool, { ...this.options, hostReboot: origin });
+  }
+  private async submissionCompany(client: DatabaseClient, tenant: string, alias: string, request: FleetOperationRequest, subject?: string): Promise<string> {
+    if (this.options.hostReboot !== undefined) {
+      await assertHostRebootSubmission(client, this.options.hostReboot, request, tenant, alias, subject);
+      return this.options.hostReboot.company_id;
+    }
+    if (request.idempotency_key.startsWith('reboot:')) throw new FleetOperationError('forbidden', 'fleet host reboot keys are reserved');
+    await assertFleetHumanAuthority(client, tenant, alias, subject);
+    return (await assertFleetAuthority(client, tenant, alias, request.target, true, subject, this.options.authorityScope)).actingCompany;
+  }
   async preview(tenant: string, alias: string, input: FleetOperationRequest, actorSubject?: string): Promise<FleetOperationPreview> {
     const request = fleetRequest(input);
     return this.transaction(async (client) => {
-      await assertFleetHumanAuthority(client, tenant, alias, actorSubject);
-      const authority = await assertFleetAuthority(client, tenant, alias, request.target, true, actorSubject, this.options.authorityScope);
-      await lockFleetRevision(client, request.expected_revision, authority.actingCompany);
+      const company = await this.submissionCompany(client, tenant, alias, request, actorSubject);
+      await lockFleetRevision(client, request.expected_revision, company);
       return (await validateFleetTarget(client, request, this.options.controllerHost, false, this.coordinatorEnabled, this.coordinatorHosts)).preview;
     });
   }
@@ -52,36 +65,37 @@ export class FleetOperationsRepository extends FleetOperationExecution {
     try {
       return await this.transaction(async (client) => {
         await lockFleetRevision(client);
-        await assertFleetHumanAuthority(client, tenant, alias, actorSubject);
-        const authority = await assertFleetAuthority(client, tenant, alias, request.target, true, actorSubject, this.options.authorityScope);
+        const company = await this.submissionCompany(client, tenant, alias, request, actorSubject);
+        const key = hostRebootStorageKey(request.idempotency_key);
         const prior = (await client.query<FleetOperationRow>(
           'SELECT * FROM fleet_operations WHERE actor_tenant=$1 AND actor_alias=$2 AND idempotency_key=$3 FOR UPDATE',
-          [tenant, alias, request.idempotency_key])).rows[0];
+          [tenant, alias, key])).rows[0];
         if (prior) {
           await loadFleetOrigin(client, prior);
-          if (prior.request_hash !== hash || prior.actor_subject !== actorSubject || prior.company_id !== authority.actingCompany
-              || (prior.acting_company !== undefined && prior.acting_company !== authority.actingCompany)) {
+          if (prior.request_hash !== hash || prior.actor_subject !== actorSubject || prior.company_id !== company
+              || (prior.acting_company !== undefined && prior.acting_company !== company)) {
             throw new FleetOperationError('conflict', 'idempotency key already represents a different request, company or human origin');
           }
           return publicFleetOperation(prior);
         }
-        await lockFleetRevision(client, request.expected_revision, authority.actingCompany);
+        await lockFleetRevision(client, request.expected_revision, company);
         const { host, preview } = await validateFleetTarget(client, request, this.options.controllerHost, false, this.coordinatorEnabled, this.coordinatorHosts);
         if (!preview.can_apply) throw new FleetOperationError('conflict', 'target has durable dependencies; retire it instead');
-        await this.options.admission?.(client, authority.actingCompany, request);
-        if (actorSubject !== undefined) await preemptUnpreparedMaintenance(client, authority.actingCompany, request.target,
+        await this.options.admission?.(client, company, request);
+        if (actorSubject !== undefined && this.options.hostReboot === undefined) await preemptUnpreparedMaintenance(client, company, request.target,
           { tenant_id: tenant, alias, actor_subject: actorSubject, request_sha256: hash });
         const inserted = (await client.query<FleetOperationRow>(
           `INSERT INTO fleet_operations(actor_tenant,actor_alias,target,target_key,cohort_key,executor_host,kind,request,
             request_hash,idempotency_key,expected_revision,steps,company_id)
            VALUES($1,$2,$3::jsonb,$4,$13,$5,$6,$7::jsonb,$8,$9,$10,$11::jsonb,$12) RETURNING *`,
           [tenant, alias, JSON.stringify(request.target), sha256Hex(request.target), host, request.kind, JSON.stringify(request),
-            hash, request.idempotency_key, request.expected_revision,
-            JSON.stringify(preview.steps.map((name) => ({ name, status: 'pending' }))), authority.actingCompany,
-            `fleet:${authority.actingCompany}:${host}`])).rows[0];
+            hash, key, request.expected_revision,
+            JSON.stringify(preview.steps.map((name) => ({ name, status: 'pending' }))), company,
+            `fleet:${company}:${host}`])).rows[0];
         if (!inserted) throw new Error('fleet operation insert returned no row');
-        await recordFleetEvent(client, inserted.id, 0, 'queued', { acting_company: authority.actingCompany,
-          ...(actorSubject === undefined ? {} : { actor_subject: actorSubject }) });
+        await recordFleetEvent(client, inserted.id, 0, 'queued', { acting_company: company,
+          ...(actorSubject === undefined ? {} : { actor_subject: actorSubject }),
+          ...(this.options.hostReboot === undefined ? {} : { host_reboot: this.options.hostReboot }) });
         return publicFleetOperation(await loadFleetOrigin(client, inserted));
       });
     } catch (error) {
@@ -145,7 +159,7 @@ export class FleetOperationsRepository extends FleetOperationExecution {
       const authority = await resolveFleetAuthority(client, tenant, alias, actorSubject, this.options.authorityScope);
       if (row.company_id !== authority.actingCompany) throw new FleetOperationError('not_found', 'fleet operation was not found');
       await assertFleetTargetAuthority(client, authority, tenant, row.target, true);
-      await assertFleetOperationAuthority(client, row);
+      await assertFleetOperationAuthority(client, row, { cancellingHostReboot: action === 'cancel' });
       if (Number(row.version) !== expected) throw new FleetOperationError('conflict', 'operation version changed');
       if (row.status === 'cancelled' || row.status === 'succeeded') throw new FleetOperationError('conflict', 'operation is terminal');
       if (await fleetReplacementCommit(client, row.id) !== undefined) throw new FleetOperationError('conflict', 'replacement is committed and its retirement must finish');

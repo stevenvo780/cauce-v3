@@ -1,7 +1,8 @@
 import { normalize } from 'node:path';
 import { z } from 'zod';
 import type { FleetCapability, FleetOperationRequest } from '@cauce/protocol';
-import { FleetOperationError, FleetOperationsRepository, assertFleetAuthority, fleetHostAvailability, lockFleetRevision, withTransaction, type CompanyAuthoritySource, type DatabaseClient, type DatabasePool } from '@cauce/store';
+import { FleetOperationError, FleetOperationsRepository, HOST_REBOOT_ACTOR, HOST_REBOOT_ALIAS, assertFleetAuthority, fleetHostAvailability,
+  lockFleetRevision, withTransaction, type CompanyAuthoritySource, type DatabaseClient, type DatabasePool, type HostRebootOrigin } from '@cauce/store';
 import { assertFleetPlacement, assertFleetProviderAccount } from '../console/fleet-capability.js';
 import { displayFleetOperation } from '../console/fleet-operation-display.js';
 import { readPrivateJson } from './provider-login.js';
@@ -12,6 +13,7 @@ import { HostLegacyAdoptionProbe } from './adoption-bridge-client.js';
 import { createLegacyFleetAdoptionService } from './adoption.js';
 import type { HostCapabilityRegistry } from './host-channel.capabilities.js';
 import type { FleetOperationsRepositoryBinding } from '../console/fleet-operations.routes.js';
+import { createHostRebootReconciler, hostRebootEnabled } from './host-reboot.js';
 
 const Path = z.string().refine(value => value.startsWith('/') && normalize(value) === value && !/[\p{Cc}]/u.test(value));
 const Host = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/u);
@@ -86,17 +88,23 @@ export async function configuredFleetGateway(pool: DatabasePool, capability: Fle
       ...(enrolled === undefined ? {} : { enrolled }) });
   const repository = !capability.available && options.hostCapabilityRegistry===undefined ? undefined : fleetRepository(pool, environment, config);
   // Workers take the fleet revision lock and then update agents: any row lock taken before it here would deadlock them.
-  const approved=async(client:DatabaseClient,tenant:string,alias:string,input:FleetOperationRequest,subject?:string,source?:CompanyAuthoritySource)=>{
+  const approved=async(client:DatabaseClient,tenant:string,alias:string,input:FleetOperationRequest,subject?:string,source?:CompanyAuthoritySource,
+    reboot?:HostRebootOrigin)=>{
     await lockFleetRevision(client);
     const registry=options.hostCapabilityRegistry;
-    const authority=await assertFleetAuthority(client,tenant,alias,input.target,true,subject,source);
-    const current=registry===undefined?capability:await registry.fleet(authority.actingCompany,capability);
-    assertFleetPlacement(current,input);await assertFleetProviderAccount(pool,current,input);await assertFleetHostOperable(client,input);
+    const company=reboot?.company_id??(await assertFleetAuthority(client,tenant,alias,input.target,true,subject,source)).actingCompany;
+    const current=registry===undefined?capability:await registry.fleet(company,capability);
+    assertFleetPlacement(current,input);await assertFleetProviderAccount(pool,current,input);
+    try { await assertFleetHostOperable(client,input); }
+    catch (error) {
+      if (reboot !== undefined && error instanceof FleetHostUnavailableError) throw new FleetOperationError('conflict', error.message);
+      throw error;
+    }
     if (input.kind === 'recover' && registry !== undefined) {
       const recoveryHost = await placedHostId(client, input.target);
       const signed = await client.query('SELECT 1 FROM fleet_host_identities WHERE host_id=$1', [recoveryHost]);
       const supported = signed.rowCount
-        ? (await registry.read(authority.actingCompany)).some(host => host.host_id === recoveryHost
+        ? (await registry.read(company)).some(host => host.host_id === recoveryHost
           && host.executor_ready && host.capabilities.agent_recovery === true)
         : capability.available && capability.actions.includes('recover')
           && capability.placements.some(host => host.host_id === recoveryHost);
@@ -108,7 +116,7 @@ export async function configuredFleetGateway(pool: DatabasePool, capability: Fle
     const selected=registry!==undefined && input.target.resource==='agent'
       && config!==undefined && current.placements.some(host=>host.host_id===hostId)
       && !config.hosts.some(host=>host.host_id===hostId)?new FleetOperationsRepository(pool):repository;
-    return (source===undefined?selected:selected.forAuthority(source)).forTransaction(client);
+    return (reboot!==undefined?selected.forHostReboot(reboot):source===undefined?selected:selected.forAuthority(source)).forTransaction(client);
   };
   const bind=(selected:FleetOperationsRepository,source?:CompanyAuthoritySource):FleetOperationsRepositoryBinding=>{
     const scoped=source===undefined?selected:selected.forAuthority(source);
@@ -131,11 +139,21 @@ export async function configuredFleetGateway(pool: DatabasePool, capability: Fle
     };
   };
   const binding=repository===undefined?undefined:bind(repository);
+  const rebootEnabled = hostRebootEnabled(environment);
+  const reconcileFleetHostReboots = !rebootEnabled || repository === undefined ? undefined : createHostRebootReconciler(pool,
+    async (client, origin, request) => {
+      const tenant = request.target.tenant_id;
+      const active = await approved(client, tenant, HOST_REBOOT_ALIAS, request, HOST_REBOOT_ACTOR, undefined, origin);
+      const preview = await active.preview(tenant, HOST_REBOOT_ALIAS, request, HOST_REBOOT_ACTOR);
+      if (!preview.can_apply) throw new FleetOperationError('conflict', 'fleet host reboot preview cannot be applied');
+      await active.enqueue(tenant, HOST_REBOOT_ALIAS, request, HOST_REBOOT_ACTOR);
+    });
   const legacyFleetAdoptionService = config?.legacy_adoption === undefined ? undefined
     : createLegacyFleetAdoptionService(pool, new HostLegacyAdoptionProbe(config.legacy_adoption.socket_path,
       { ownerUid: config.legacy_adoption.socket_policy.ownerUid,
         ...(config.legacy_adoption.socket_policy.groupGid === undefined ? {} : { groupGid: config.legacy_adoption.socket_policy.groupGid }) }));
   return { ...(providerAuthService === undefined ? {} : { providerAuthService }),
+    ...(reconcileFleetHostReboots === undefined ? {} : { reconcileFleetHostReboots }),
     ...(legacyFleetAdoptionService === undefined ? {} : { legacyFleetAdoptionService }),
     ...(binding === undefined ? {} : { fleetOperationsRepository: binding, fleetCapability: capability }) };
 }

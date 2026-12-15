@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { platform, arch } from 'node:os';
 import { z } from 'zod';
-import { FleetCapabilitySchema } from '@cauce/protocol';
+import { BootIdSchema, FleetCapabilitySchema } from '@cauce/protocol';
 import { SignedHostChannel, HostChannelFleetSource } from './signed-source.js';
 import { FleetHostWorker } from './worker.js';
 import { performHostCommand, performHostCompensation, performHostRetirement } from './host-command.js';
@@ -61,6 +61,8 @@ export async function runEnrolledFleetHost(config: FleetHostConfig): Promise<voi
   if (report.execution_scope === 'backups') {
     await runBackupOnlyHost(config, channel, signal => capabilityReport(config, signal)); return;
   }
+  const bootId = BootIdSchema.safeParse(await readFile('/proc/sys/kernel/random/boot_id', 'utf8').then(value => value.trim(), () => undefined)).data;
+  const boot = bootId === undefined ? {} : { boot_id: bootId };
   const source = new HostChannelFleetSource(channel);
   const maintenance = new HostMaintenance(channel, config);
   const quotaSource = new HostChannelQuotaRepository(channel, config.host);
@@ -112,9 +114,9 @@ export async function runEnrolledFleetHost(config: FleetHostConfig): Promise<voi
   const heartbeat = (): Promise<void> => {
     activeReport ??= (async () => {
       await channel.request('POST', `/v3/fleet/hosts/${config.host}/heartbeat`, {
-        cli_version: '4.0.0', platform: `${platform()}/${arch()}`, docker_version: null, status: 'reachable',
+        cli_version: '4.0.0', platform: `${platform()}/${arch()}`, docker_version: null, status: 'reachable', ...boot,
       });
-      await channel.request('POST', `/v3/fleet/hosts/${config.host}/channel`, await capabilityReport(config, abort.signal));
+      await channel.request('POST', `/v3/fleet/hosts/${config.host}/channel`, { ...await capabilityReport(config, abort.signal), ...boot });
       maintenance.requestScan();
     })().finally(() => { activeReport = undefined; });
     return activeReport;
