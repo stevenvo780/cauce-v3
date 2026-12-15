@@ -1,0 +1,149 @@
+import { sign } from 'node:crypto';
+import Fastify, { type FastifyInstance } from 'fastify';
+import { afterAll, describe, expect, it } from 'vitest';
+import type { FleetCapability, FleetOperationRequest } from '@cauce/protocol';
+import { FleetOperationsRepository, hostRequestMessage, type DatabasePool, type FleetOperationClaim, type RegisteredCompany } from '@cauce/store';
+import { preparePostgresSuite } from '../../../../packages/store/test/postgres-suite.js';
+import { startTestCaseDatabase, startTestDatabase, type TestDatabase } from '../../../../tests/helpers/postgres.js';
+import { PasswordAuthProvider } from '../password-auth.js';
+import { MemoryConsoleUserStore } from '../test-support/console-users.js';
+import { registerHostEnrollmentRoutes } from '../console/host-enrollment.routes.js';
+import { configuredFleetGateway } from './gateway-config.js';
+import { HostCapabilityRegistry } from './host-channel.capabilities.js';
+import { channelCapabilities, channelCompany, channelHost, channelPacket, channelPost, type ChannelHost } from './host-channel.fixtures.js';
+import { registerHostChannelRoutes } from './host-channel.routes.js';
+
+let database: TestDatabase | undefined;
+preparePostgresSuite(import.meta.url, async () => { database = await startTestDatabase(); }, 120_000);
+afterAll(async () => { if (database) { await database.pool.end(); await database.container.stop(); } });
+const oldBoot = 'c34ed7dc-4abd-44eb-95b0-03f7eb80191b';
+const newBoot = '55027d62-ccb6-4be1-aa48-6ca0fc93d267';
+
+async function beat(app: FastifyInstance, host: ChannelHost, boot_id: string): Promise<void> {
+  const path = `/v3/fleet/hosts/${host.host_id}/heartbeat`;
+  const packet = channelPacket(host, { cli_version: 'test', platform: 'linux', docker_version: null, status: 'reachable', boot_id });
+  packet.proof = sign(null, Buffer.from(hostRequestMessage('POST', path, packet)), host.keys.privateKey).toString('base64');
+  expect((await app.inject({ method: 'POST', url: path, payload: packet })).statusCode).toBe(200);
+}
+
+async function addAgent(pool: DatabasePool, company: RegisteredCompany, host: ChannelHost, alias: string,
+  lifecycle = 'ready', retired = false): Promise<void> {
+  await pool.query("INSERT INTO memberships(tenant_id,room_id,alias,role) VALUES($1,'office',$2,'agent')", [company.hub.id, alias]);
+  await pool.query(`INSERT INTO agents(tenant_id,alias,company_id,runtime_key,harness_id,host_id,runtime_mode,container_name,runtime_user,
+    home_directory,state_directory,systemd_user,primary_room_id,primary_account_id,enabled,lifecycle_state,retired_at)
+    VALUES($1,$2,$3,$2,'codex',$4,'container',$2,'dev','/home/dev',$5,'stev','office',$6,$7,$8,CASE WHEN $9 THEN now() END)`,
+  [company.hub.id, alias, company.company.id, host.host_id, `/home/dev/.cauce/${alias}`, `${company.company.id}-account`,
+    lifecycle !== 'draft' && !retired, lifecycle, retired]);
+}
+
+describe('host boot reconciliation with signed executor and PostgreSQL', () => {
+  it('uses the console repository to enqueue, fence and record one attempt per eligible agent with a shared host limit', async () => {
+    if (database === undefined) throw new Error('missing test database');
+    const { pool, adminPool, close } = await startTestCaseDatabase(database);
+    const app = Fastify();
+    const auth = new PasswordAuthProvider({ users: new MemoryConsoleUserStore(), signingKey: Buffer.alloc(32, 7) });
+    registerHostEnrollmentRoutes(app, auth, pool, [], undefined, true);
+    registerHostChannelRoutes(app, pool);
+    try {
+      const company = await channelCompany(pool, 'reboot');
+      const host = await channelHost(pool, company);
+      const otherHost = await channelHost(pool, company, 'reboot-other');
+      const registry = new HostCapabilityRegistry(pool);
+      const options = { hostCapabilityRegistry: registry };
+      const unavailable: FleetCapability = { available: false, actions: [], placements: [], reason: 'executor_unconfigured' };
+      expect((await configuredFleetGateway(pool, unavailable, {}, options)).reconcileFleetHostReboots).toBeUndefined();
+      const { reconcileFleetHostReboots: reconcile } = await configuredFleetGateway(pool, unavailable,
+        { CAUCE_FLEET_HOST_REBOOT_ENABLED: '1' }, options);
+      if (reconcile === undefined) throw new Error('missing reboot reconciler');
+      const repository = new FleetOperationsRepository(pool);
+      const subject = `console:${company.user.id}`;
+      const operations = async () => (await repository.listRecent(company.hub.id, 'owner', 100, subject))
+        .filter(operation => operation.kind === 'start');
+      const reportCapability = async (boot_id: string) => {
+        expect((await channelPost(app, host, { ...channelCapabilities(), boot_id })).statusCode).toBe(200);
+      };
+      const elapseSpacing = () => adminPool.query(`UPDATE fleet_host_identities SET report=jsonb_set(report,'{reboot,next_at}',
+        to_jsonb((clock_timestamp()-interval '1 second')::text)) WHERE host_id=$1`, [host.host_id]);
+      for (let index = 0; index < 13; index++) {
+        await addAgent(pool, company, host, `z-agent-${String(index).padStart(2, '0')}`, index === 0 ? 'verifying' : 'ready');
+      }
+      await addAgent(pool, company, host, 'a-stopped', 'draft');
+      await addAgent(pool, company, host, 'a-retired', 'retired', true);
+      await addAgent(pool, company, otherHost, 'a-other-host');
+      await addAgent(pool, company, host, 'a-old-lease');
+      await pool.query("UPDATE agents SET model_id='gpt-5' WHERE tenant_id=$1 AND alias IN ('a-other-host','z-agent-02')", [company.hub.id]);
+      const maintenance = { resource: 'host_maintenance', action: 'reconcile', release_sha256: 'f'.repeat(64) };
+      expect((await channelPost(app, otherHost, maintenance)).json()).toMatchObject({ operations: [{ kind: 'update' }] });
+      const maintenanceClaim = (await channelPost(app, otherHost, { resource: 'fleet_operation', action: 'claim' }))
+        .json<{ claim: FleetOperationClaim }>().claim;
+      const maintenanceFence = { operation_id: maintenanceClaim.operation.id, claim_token: maintenanceClaim.claim_token, epoch: maintenanceClaim.epoch };
+      expect((await channelPost(app, otherHost, { resource: 'host_maintenance', action: 'defer', claim: maintenanceFence,
+        reason: 'preflight_unavailable' })).json()).toMatchObject({ status: 'queued' });
+      await pool.query(`INSERT INTO connection_leases(tenant_id,alias,instance_id,epoch,lease_until)
+        VALUES($1,'a-old-lease','prior-boot',1,now()+interval '15 minutes')`, [company.hub.id]);
+      await beat(app, host, oldBoot);
+      await reportCapability(oldBoot);
+      await reconcile();
+      expect(await operations()).toHaveLength(0);
+      await beat(app, host, newBoot);
+      await reconcile();
+      expect(await operations()).toHaveLength(0);
+      await reportCapability(newBoot);
+      expect((await channelPost(app, host, maintenance)).json()).toEqual({ operations: [] });
+      await Promise.all([reconcile(), reconcile()]);
+      const [first] = await operations();
+      if (first === undefined) throw new Error('reboot operation missing');
+      expect(first).toMatchObject({ kind: 'start', actor: { actor_subject: 'system:host-reboot' }, target: { alias: 'z-agent-00' }, status: 'queued' });
+      const key = `reboot:${host.host_id}:${newBoot}:z-agent-00`;
+      expect((await pool.query<{ idempotency_key: string }>('SELECT idempotency_key FROM fleet_operations WHERE id=$1', [first.id])).rows)
+        .toEqual([{ idempotency_key: key }]);
+      const impersonation: FleetOperationRequest = { kind: 'start', target: { resource: 'agent', tenant_id: company.hub.id, alias: 'z-agent-00' },
+        parameters: {}, idempotency_key: key, expected_revision: first.expected_revision };
+      await expect(repository.enqueue(company.hub.id, 'owner', impersonation, subject)).rejects.toThrow('keys are reserved');
+      const claimResponse = await channelPost(app, host, { resource: 'fleet_operation', action: 'claim' });
+      expect(claimResponse.statusCode).toBe(200);
+      const { claim } = claimResponse.json<{ claim: FleetOperationClaim }>();
+      const fence = { operation_id: claim.operation.id, claim_token: claim.claim_token, epoch: claim.epoch };
+      const prepare = await channelPost(app, host, { resource: 'fleet_operation', action: 'prepare', claim: fence });
+      expect(prepare.statusCode, prepare.body).toBe(200);
+      expect(prepare.json()).toMatchObject({ operation: { steps: [{ name: 'prepare', status: 'succeeded' },
+        { name: 'runtime' }, { name: 'authenticate' }, { name: 'profile' }, { name: 'verify' }, { name: 'admission' }] } });
+      expect((await channelPost(app, host, { resource: 'fleet_operation', action: 'start_step', claim: fence, step: 'runtime' })).statusCode).toBe(200);
+      const failed = await channelPost(app, host, { resource: 'fleet_operation', action: 'fail', claim: fence,
+        error: { code: 'STEP_FAILED', step: 'runtime', retryable: true } });
+      expect(failed.json()).toMatchObject({ status: 'failed' });
+      await beat(app, host, newBoot);
+      await reconcile();
+      expect(await operations()).toHaveLength(1);
+      await adminPool.query("UPDATE connection_leases SET lease_until=now()-interval '1 second' WHERE alias='a-old-lease'");
+      for (let count = 2; count <= 12; count++) {
+        await elapseSpacing();
+        await reconcile();
+        const queued = (await operations()).filter(operation => operation.status === 'queued');
+        expect(queued).toHaveLength(1);
+        const operation = queued[0];
+        if (!operation) throw new Error('operation missing');
+        expect(operation.expected_revision).toBeGreaterThan(first.expected_revision);
+        if (count === 2) {
+          expect(operation.target).toMatchObject({ alias: 'a-old-lease' });
+          await pool.query("UPDATE connection_leases SET lease_until=now()+interval '10 minutes' WHERE tenant_id=$1 AND alias='a-old-lease'", [company.hub.id]);
+          const claimed = (await channelPost(app, host, { resource: 'fleet_operation', action: 'claim' })).json<{ claim: FleetOperationClaim }>().claim;
+          const lateFence = { operation_id: claimed.operation.id, claim_token: claimed.claim_token, epoch: claimed.epoch };
+          expect((await channelPost(app, host, { resource: 'fleet_operation', action: 'prepare', claim: lateFence })).statusCode).toBe(409);
+          expect((await channelPost(app, host, { resource: 'fleet_operation', action: 'fail', claim: lateFence,
+            error: { code: 'REVISION_CONFLICT', retryable: true } })).json()).toMatchObject({ status: 'failed', desired_revision: null });
+          expect((await pool.query('SELECT enabled,lifecycle_state FROM agents WHERE tenant_id=$1 AND alias=$2', [company.hub.id, 'a-old-lease'])).rows)
+            .toEqual([{ enabled: true, lifecycle_state: 'ready' }]);
+        } else await repository.cancel(company.hub.id, 'owner', operation.id, operation.version, subject);
+      }
+      await elapseSpacing();
+      await reconcile();
+      await beat(app, host, newBoot);
+      await reconcile();
+      const finished = await operations();
+      expect(finished).toHaveLength(12);
+      expect(new Set(finished.map(operation => JSON.stringify(operation.target))).size).toBe(12);
+      expect(finished.find(operation => operation.id === first.id)?.status).toBe('failed');
+    } finally { await app.close(); await close(); }
+  });
+});
