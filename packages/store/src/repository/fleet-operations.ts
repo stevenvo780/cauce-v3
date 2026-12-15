@@ -22,8 +22,9 @@ export class FleetOperationsRepository extends FleetOperationExecution {
   protected readonly coordinatorHosts: readonly string[] | undefined;
   constructor(pool: DatabasePool, private readonly options: { controllerHost?: string; coordinatorEnabled?: boolean; coordinatorHosts?: readonly string[];
     transactionClient?: DatabaseClient; authorityScope?: FleetAuthorityScope; stepMaxMs?: number; admission?: FleetEnqueueAdmission;
-    hostReboot?: HostRebootOrigin } = {}) {
-    super(pool, options.transactionClient, options.stepMaxMs); this.controllerHost = options.controllerHost; this.coordinatorEnabled = options.coordinatorEnabled === true;
+    hostReboot?: HostRebootOrigin; maintenanceAuthTimeoutMs?: number } = {}) {
+    super(pool, options.transactionClient, options.stepMaxMs, options.maintenanceAuthTimeoutMs);
+    this.controllerHost = options.controllerHost; this.coordinatorEnabled = options.coordinatorEnabled === true;
     this.coordinatorHosts = options.coordinatorHosts === undefined ? undefined : Object.freeze([...options.coordinatorHosts]);
   }
   forTransaction(client: DatabaseClient): FleetOperationsRepository {

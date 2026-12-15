@@ -13,6 +13,7 @@ const Origin = Identity.omit({ company_id: true }).extend({ release_sha256: Hash
 type MaintenanceOrigin = z.infer<typeof Origin>;
 export type HostMaintenanceIdentity = z.infer<typeof Identity>;
 export type MaintenanceDeferReason = 'pending_deliveries' | 'provider_login' | 'composer_busy' | 'turn_active' | 'tui_unreadable' | 'preflight_unavailable';
+export const FLEET_MAINTENANCE_AUTH_TIMEOUT_MS = 30 * 60_000;
 export const FLEET_MAINTENANCE_DEFERRED = `EXISTS (SELECT 1 FROM (SELECT metadata->'maintenance_deferred'->>'retry_at' AS retry_at
   FROM fleet_operation_events WHERE operation_id=operation.id AND event='renewed'
     AND metadata ? 'maintenance_deferred' ORDER BY id DESC LIMIT 1) deferred
@@ -172,6 +173,17 @@ export async function cancelStaleMaintenance(client: DatabaseClient, row: FleetO
     error='{"code":"CANCELLED","retryable":false}',updated_at=clock_timestamp() WHERE id=$1 RETURNING version`, [row.id])).rows[0];
   if (next) await recordFleetEvent(client, row.id, Number(next.version), 'cancelled', { maintenance_skipped: 'revision_changed' });
   return true;
+}
+export async function expireMaintenanceAuth(client: DatabaseClient, host: string, company: string | null, timeoutMs: number): Promise<void> {
+  const { rows } = await client.query<{ id: string; version: string }>(`UPDATE fleet_operations operation
+    SET status='cancelling',cancel_requested=true,error=NULL,version=version+1,updated_at=clock_timestamp()
+    WHERE operation.executor_host=$1 AND ($2::text IS NULL OR operation.company_id=$2)
+      AND operation.kind='update' AND operation.status='awaiting_auth' AND operation.worker_id IS NULL
+      AND EXISTS (SELECT 1 FROM (${queuedOriginSql('operation')}) origin WHERE origin.metadata->>'actor_subject' LIKE 'host:%')
+      AND (SELECT created_at FROM fleet_operation_events WHERE operation_id=operation.id AND event='awaiting_auth'
+        ORDER BY id DESC LIMIT 1)<=clock_timestamp()-$3::integer*interval '1 millisecond'
+    RETURNING id,version`, [host, company, timeoutMs]);
+  for (const row of rows) await recordFleetEvent(client, row.id, Number(row.version), 'cancel_requested', { reason: 'maintenance_auth_timeout' });
 }
 export async function preemptUnpreparedMaintenance(client: DatabaseClient, company: string, target: FleetTarget,
   actor: { tenant_id: string; alias: string; actor_subject: string; request_sha256: string }): Promise<void> {

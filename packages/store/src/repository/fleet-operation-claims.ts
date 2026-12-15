@@ -5,7 +5,8 @@ import { lockFleetRevision, recordFleetEvent } from './fleet-operation-authority
 import { FleetOperationError, publicFleetOperation, type FleetOperationClaim, type FleetOperationRow } from './fleet-operation-contracts.js';
 import { fleetReplacementCommit } from './fleet-operation-retirement.js';
 import { assertFleetOperationAuthority, loadFleetOrigin } from './fleet-operation-human.js';
-import { FLEET_MAINTENANCE_CLAIM_ALLOWED, FLEET_MAINTENANCE_DEFERRED, cancelStaleMaintenance } from './fleet-operation-maintenance.js';
+import { FLEET_MAINTENANCE_AUTH_TIMEOUT_MS, FLEET_MAINTENANCE_CLAIM_ALLOWED, FLEET_MAINTENANCE_DEFERRED,
+  cancelStaleMaintenance, expireMaintenanceAuth } from './fleet-operation-maintenance.js';
 import { fleetRollbackIntent } from './fleet-operation-rollback-intent.js';
 
 function leaseParameters(worker: string, host: string, leaseMs: number): void {
@@ -22,9 +23,13 @@ export const FLEET_COMPENSATION_BACKOFF_CAP_MS = 300_000;
 export const FLEET_STEP_MAX_MS = 30 * 60_000;
 export abstract class FleetOperationClaims {
   private readonly stepMaxMs: number;
-  constructor(protected readonly pool: DatabasePool, private readonly transactionClient?: DatabaseClient, stepMaxMs = FLEET_STEP_MAX_MS) {
+  constructor(protected readonly pool: DatabasePool, private readonly transactionClient?: DatabaseClient, stepMaxMs = FLEET_STEP_MAX_MS,
+    private readonly maintenanceAuthTimeoutMs = FLEET_MAINTENANCE_AUTH_TIMEOUT_MS) {
     if (!Number.isSafeInteger(stepMaxMs) || stepMaxMs < 1000 || stepMaxMs > 86_400_000) {
       throw new FleetOperationError('invalid_input', 'fleet step duration bound is invalid');
+    }
+    if (!Number.isSafeInteger(maintenanceAuthTimeoutMs) || maintenanceAuthTimeoutMs < 1000 || maintenanceAuthTimeoutMs > 86_400_000) {
+      throw new FleetOperationError('invalid_input', 'maintenance authentication timeout is invalid');
     }
     this.stepMaxMs = stepMaxMs;
   }
@@ -39,6 +44,7 @@ export abstract class FleetOperationClaims {
       await client.query(`UPDATE fleet_operations SET worker_id=NULL,claim_token=NULL,lease_expires_at=NULL,
         version=version+1,updated_at=clock_timestamp() WHERE worker_id IS NOT NULL AND lease_expires_at<=clock_timestamp()
           AND ($1::text IS NULL OR company_id=$1)`, [companyId ?? null]);
+      await expireMaintenanceAuth(client, host, companyId ?? null, this.maintenanceAuthTimeoutMs);
       // One claimed operation per company: prepare and settle advance the company revision its in-flight steps re-check.
       const row = (await client.query<FleetOperationRow>(
         `SELECT operation.* FROM fleet_operations operation
