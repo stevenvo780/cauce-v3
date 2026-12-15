@@ -72,19 +72,23 @@ def read_environment(filename: pathlib.Path) -> dict:
     return values
 
 
-def publication(entry: dict, filename: pathlib.Path, raw: bytes | None, mode: int, work: pathlib.Path, save, *, advance: bool = False) -> None:
+def publication(entry: dict, filename: pathlib.Path, raw: bytes | None, mode: int, work: pathlib.Path, save, *,
+                advance: bool = False, expected_previous: str | None = None) -> None:
     key = str(filename)
     expected = hashlib.sha256(raw).hexdigest() if raw is not None else None
     previous = entry['files'].get(key)
     if previous is None:
         current = read_file(filename, mode) if os.path.lexists(filename) else None
+        current_digest = hashlib.sha256(current).hexdigest() if current is not None else None
+        if expected_previous is not None and current_digest != expected_previous:
+            raise SafeFailure('terminal stale selector changed before publication')
         if current == raw:
             return
         backup = None
         if current is not None:
             backup = work / ('before-' + str(len(entry['files'])))
             write_file(backup, current, 0o600)
-        previous = {'sha256': expected, 'owned': [expected], 'mode': mode, 'previous': hashlib.sha256(current).hexdigest() if current is not None else None,
+        previous = {'sha256': expected, 'owned': [expected], 'mode': mode, 'previous': current_digest,
                     'backup': str(backup) if backup else None}
         entry['files'][key] = previous
         save()
@@ -191,11 +195,16 @@ def _ensure(policy: dict, context: dict, agent: dict, generation: pathlib.Path, 
     pki = directory(pki_root, selected)
     unit = 'cauce-v3-pty@' + selected + '.service'
     dropins = directory(unit_root, unit + '.d', private=False)
+    pending_selector = (generation, identity) if generation.name == journal.get('admission_pending_generation') else None
     if 'unit_before' not in entry:
-        pinned = pin_unit(unit, unit_root, template, agent=agent)
+        pinned = pin_unit(unit, unit_root, template, agent=agent, pending_selector=pending_selector)
         entry['unit_before'] = unit_state(unit, unit_root)
         entry['legacy_dropins'] = pinned.get('legacy_dropins', [])
+        if 'stale_selector_sha256' in pinned:
+            entry['stale_selector_sha256'] = pinned['stale_selector_sha256']
         save()
+    if entry.get('stale_selector_sha256') and pending_selector is None:
+        raise SafeFailure('terminal stale selector requires its pending admission')
     if entry['new_credentials'] and not (entry.get('credentials_published') or was_verified):
         from fleet_executor_authority import issue_terminal
         csr = prepare_request(work, agent['runtime_key'], entry, save)
@@ -238,7 +247,8 @@ def _ensure(policy: dict, context: dict, agent: dict, generation: pathlib.Path, 
     approved_selector = selector(ops, version, policy['roots']['state'], generation.name,
                                  agent['runtime_key'], identity, policy['host_id'],
                                  shared_tui=policy['bundles'][agent['harness_id']].get('shared_tui', False))
-    publication(entry, dropins / 'zz-fleet-terminal.conf', approved_selector, 0o600, work, save, advance=True)
+    publication(entry, dropins / 'zz-fleet-terminal.conf', approved_selector, 0o600, work, save, advance=True,
+                expected_previous=entry.get('stale_selector_sha256'))
     for previous in entry.get('legacy_dropins', []):
         filename = pathlib.Path(previous['path'])
         if filename.parent != dropins or filename.name >= 'zz-fleet-terminal.conf':

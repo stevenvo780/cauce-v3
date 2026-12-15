@@ -147,7 +147,8 @@ def legacy_selector(filename: pathlib.Path, values: dict, commands: list[str], u
         del sys.path[0]
 
 
-def pin_unit(unit: str, root: pathlib.Path, body: bytes, expected_selector: bytes | None = None, *, agent: dict) -> dict:
+def pin_unit(unit: str, root: pathlib.Path, body: bytes, expected_selector: bytes | None = None, *, agent: dict,
+             pending_selector: tuple[pathlib.Path, str] | None = None) -> dict:
     row = properties(unit, root)
     if row.get('LoadState') == 'not-found':
         return row
@@ -193,8 +194,18 @@ def pin_unit(unit: str, root: pathlib.Path, body: bytes, expected_selector: byte
                 installed_release(ops.parent)
                 if values.get('CAUCE_PTY_FLEET_RUNTIME_KEY') != agent['runtime_key']:
                     raise SafeFailure('terminal selector belongs to another physical identity')
-                selected = launcher_row(pathlib.Path(values['CAUCE_PTY_FLEET_STATE']), values['CAUCE_PTY_FLEET_GENERATION'],
-                    agent['runtime_key'], values['CAUCE_PTY_FLEET_IDENTITY'])
+                state = pathlib.Path(values['CAUCE_PTY_FLEET_STATE'])
+                generation = values['CAUCE_PTY_FLEET_GENERATION']
+                identity = values['CAUCE_PTY_FLEET_IDENTITY']
+                if expected_selector is None and pending_selector is not None \
+                        and filename == root / (unit + '.d') / 'zz-fleet-terminal.conf':
+                    pending, pending_identity = pending_selector
+                    if pending.parent.parent == state and pending.name != generation \
+                            and re.fullmatch(r'[a-f0-9]{64}', generation) and identity == pending_identity \
+                            and values['CAUCE_PTY_FLEET_HOST'] == agent['host_id']:
+                        row = {**row, 'stale_selector_sha256': hashlib.sha256(raw).hexdigest()}
+                        continue
+                selected = launcher_row(state, generation, agent['runtime_key'], identity)
                 if selected['tenant'] != agent['tenant_id'] or selected.get('alias', agent['runtime_key']) != agent['alias']:
                     raise SafeFailure('terminal selector belongs to another wire identity')
                 if expected_selector is not None and raw != expected_selector:
