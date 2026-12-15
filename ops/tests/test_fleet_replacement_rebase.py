@@ -153,6 +153,30 @@ class RestoreSourceRebaseTest(unittest.TestCase):
         self.assertIn('manifests/hades.yaml', receipt['files'])
         self.assertIn('rebased_applied', executor.journal['replacement_compensation'])
 
+    def test_reports_a_concurrent_publish_as_a_safe_failure(self):
+        from fleet_runtime_apply import publish_applied
+
+        failed = self.row('hades', enabled=False, lifecycle_state='failed')
+        expected = self.publish(self.fleet(failed))
+        _, restore = self.restore(self.fleet(failed), expected)
+        concurrent = self.fleet(failed, self.row('kant'))
+        pointer = self.state / 'desired-fleet.json'
+
+        def publish_after_concurrent_change(state, generation, previous):
+            desired = pointer.read_bytes()
+            other = self.materialize(concurrent, {}, state)
+            publish_applied(state, other['generation'], previous)
+            pointer.write_bytes(desired)
+            publish_applied(state, generation, previous)
+
+        with mock.patch('fleet_runtime_apply.publish_applied', side_effect=publish_after_concurrent_change), \
+                self.assertRaisesRegex(SafeFailure, 'fleet generation changed during replacement rollback'):
+            restore()
+
+        applied = self.load_applied(self.state)
+        self.assertIn('manifests/kant.yaml', applied['files'])
+        self.assertNotIn('manifests/hades.yaml', applied['files'])
+
     def test_preserves_verified_artifacts_rendered_by_an_older_release(self):
         from fleet_derive import HARNESS_RULES
 

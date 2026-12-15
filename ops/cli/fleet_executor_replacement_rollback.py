@@ -12,6 +12,7 @@ from fleet_executor_policy import SafeFailure, approve_agent
 
 RESTORED_LABEL = 'cauce.fleet.restored_by'
 APPLIED_RUNTIME_CHANGED = 'replacement runtime changed in the applied fleet'
+PUBLISH_GENERATION_CHANGED = 'fleet generation changed during replacement rollback'
 
 
 def canonical(value) -> str:
@@ -406,7 +407,12 @@ def restore_source(executor, value: dict) -> dict:
         if rebase not in history:
             history.append(rebase)
             executor.save()
-    publish_applied(executor.state, receipt['generation'], current)
+    try:
+        publish_applied(executor.state, receipt['generation'], current)
+    except ValueError as error:
+        if str(error) in {'desired fleet changed before application', 'applied fleet generation changed'}:
+            raise SafeFailure(PUBLISH_GENERATION_CHANGED) from None
+        raise SafeFailure('replacement original unverified') from None
     return receipt
 
 
@@ -580,6 +586,6 @@ def compensate(executor) -> dict | None:
         except OSError:
             pass
         if isinstance(error, SafeFailure) and str(error) in {
-                'replacement original unverified', 'replacement snapshot missing', APPLIED_RUNTIME_CHANGED}:
+                'replacement original unverified', 'replacement snapshot missing', APPLIED_RUNTIME_CHANGED, PUBLISH_GENERATION_CHANGED}:
             raise
         raise SafeFailure('replacement authority unverified') from None
