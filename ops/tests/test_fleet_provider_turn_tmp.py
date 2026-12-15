@@ -27,6 +27,32 @@ class SpaceTurnTemporaryTests(unittest.TestCase):
         self.assertEqual(identity.space_turn_tmpdir(str(state)), str(state / 'space' / 'tmp'))
         self.assertFalse(state.parent.exists())
 
+    def test_container_claude_authenticates_with_a_read_only_root(self):
+        packet = {
+            'agent': {'home_directory': str(self.root), 'state_directory': str(self.root),
+                      'runtime_mode': 'container', 'harness_id': 'claude'},
+            'profile_binding': {'provider': 'claude', 'path': str(self.root / 'profile')},
+            'identity': 'owner@fixture.invalid',
+            'nonce': 'fixture',
+        }
+        probe = self.root / 'claude-probe.py'
+        probe.write_text(
+            'import errno, json, os, pathlib, sys, tempfile\n'
+            'if os.environ.get("TMPDIR", "/tmp") != str(pathlib.Path.cwd()):\n'
+            '    print(os.strerror(errno.EROFS), file=sys.stderr)\n'
+            '    sys.exit(1)\n'
+            'with tempfile.TemporaryFile():\n'
+            '    result = {"loggedIn": True, "email": "owner@fixture.invalid"} if sys.argv[1] == "auth" else '
+            '{"is_error": False, "result": "CAUCE_BOOTSTRAP_fixture"}\n'
+            '    print(json.dumps(result))\n'
+        )
+        run = identity.command_output
+        with mock.patch.object(identity, 'provider_command', return_value=str(probe)), \
+                mock.patch.object(identity, 'command_output', side_effect=lambda command, *args:
+                                  run([sys.executable, *command], *args)):
+            actual = identity.authenticated_identity(packet)
+        self.assertEqual(actual, packet['identity'], identity.last_probe_failure())
+
     def test_resolution_and_preparation_reject_noncanonical_state_paths(self):
         for state in ('relative', '/', str(self.root) + '/state/', str(self.root) + '//state',
                       str(self.root) + '/./state', str(self.root) + '/state/../other'):

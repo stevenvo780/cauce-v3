@@ -392,6 +392,8 @@ def command_output(command: list[str], packet: dict, timeout: int = 30) -> bytes
             raise ProviderProofError("provider identity inspection is unavailable")
     if variable is not None:
         environment[variable] = binding["path"]
+    if binding["provider"] == "claude" and packet["agent"].get("runtime_mode") == "container":
+        environment["TMPDIR"] = packet["agent"]["state_directory"]
     # Muse 1.4.10 refuses a TMPDIR inside its workspace, which defaults to the working directory: a container turn keeps
     # the space tmp under the state directory, so the probe runs from the same projects workspace the adapter uses.
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
