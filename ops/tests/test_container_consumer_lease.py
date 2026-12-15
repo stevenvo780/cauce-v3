@@ -82,6 +82,14 @@ class ConsumerLeaseTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.assertFalse(self.retire())
 
+    def test_current_record_still_requires_exclusive_kernel_proof(self):
+        self.write(json.dumps({"pid": os.getpid(), "instance_id": "owned-instance", "starttime": "2780",
+                               "boot_id": "11111111-1111-4111-8111-111111111111"}).encode())
+        with self.path.open("rb"), self.assertRaises(PermanentError):
+            self.retire()
+        self.assertTrue(self.retire())
+        self.assertFalse(self.path.exists())
+
     def test_another_open_description_is_preserved(self):
         self.write()
         with self.path.open("rb"), self.assertRaises(PermanentError):
@@ -103,6 +111,8 @@ class ConsumerLeaseTests(unittest.TestCase):
         records = (b"", b"not-json", b"[]", b'{"pid":1,"pid":2,"instance_id":"owned"}',
                    b'{"pid":true,"instance_id":"owned"}', b'{"pid":0,"instance_id":"owned"}',
                    b'{"pid":1,"instance_id":"x"}', b'{"pid":1,"instance_id":"owned","extra":1}',
+                   b'{"pid":1,"instance_id":"owned","starttime":32}',
+                   b'{"pid":1,"instance_id":"owned","boot_id":"bad"}',
                    b'{"pid":1,"instance_id":"owned"}\xff', b" " * (LEASE.MAX_LEASE_BYTES + 1))
         for body in records:
             with self.subTest(body=body[:30]):

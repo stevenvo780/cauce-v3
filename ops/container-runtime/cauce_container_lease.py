@@ -12,6 +12,8 @@ from cauce_container_proc import matched_fs_credentials, selected_environment
 
 MAX_LEASE_BYTES = 1024
 INSTANCE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,127}")
+BOOT_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+STARTTIME_RE = re.compile(r"[0-9]{1,20}")
 
 
 def assert_alias_quiescent(runtime_alias: str, wire_alias: str, state_directory: str) -> None:
@@ -29,7 +31,7 @@ def assert_alias_quiescent(runtime_alias: str, wire_alias: str, state_directory:
             raise PermanentError("a residual process still carries this consumer alias and state")
 
 
-def legacy_document(raw: bytes) -> None:
+def lease_document(raw: bytes) -> None:
     def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
         document = dict(pairs)
         if len(document) != len(pairs):
@@ -40,10 +42,14 @@ def legacy_document(raw: bytes) -> None:
         document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
     except (UnicodeError, ValueError) as error:
         raise PermanentError("consumer lease legacy record is unknown") from error
-    if not isinstance(document, dict) or set(document) != {"pid", "instance_id"} \
+    if not isinstance(document, dict) or not {"pid", "instance_id"} <= document.keys() \
+            or not document.keys() <= {"pid", "instance_id", "boot_id", "starttime"} \
             or type(document["pid"]) is not int or not 0 < document["pid"] <= 9_007_199_254_740_991 \
             or not isinstance(document["instance_id"], str) or INSTANCE_RE.fullmatch(document["instance_id"]) is None:
         raise PermanentError("consumer lease legacy record is unknown")
+    for field, pattern in (("boot_id", BOOT_ID_RE), ("starttime", STARTTIME_RE)):
+        if field in document and (not isinstance(document[field], str) or pattern.fullmatch(document[field]) is None):
+            raise PermanentError("consumer lease process identity is invalid")
 
 
 def lease_identity(details: os.stat_result, uid: int, gid: int) -> tuple[int, ...]:
@@ -81,7 +87,7 @@ def retire_consumer_lease(state_fd: int, state_directory: str, runtime_alias: st
         raw = os.pread(lease_fd, MAX_LEASE_BYTES + 1, 0)
         if len(raw) != original[6]:
             raise PermanentError("consumer lease changed while it was inspected")
-        legacy_document(raw)
+        lease_document(raw)
         assert_alias_quiescent(runtime_alias, wire_alias, state_directory)
         previous_handler = signal.signal(signal.SIGIO, lease_break)
         try:

@@ -387,8 +387,13 @@ def validate_payload(document) -> dict:
         raise SafeFailure('invalid target tenant fields')
     if target['resource'] == 'room' and (set(target) != {'resource', 'tenant_id', 'room_id'} or not bounded_text(target.get('room_id'), 128)):
         raise SafeFailure('invalid target room')
-    if type(request['expected_revision']) is not int or request['expected_revision'] < 0 \
-            or not isinstance(request['idempotency_key'], str) or re.fullmatch(r'[A-Za-z0-9_-]{8,128}', request['idempotency_key']) is None:
+    key = request['idempotency_key']
+    if type(request['expected_revision']) is not int or request['expected_revision'] < 0 or not isinstance(key, str):
+        raise SafeFailure('invalid request revision or idempotency key')
+    reboot = re.fullmatch(r'reboot:([a-z][a-z0-9_-]{0,63}):[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:([a-z][a-z0-9_-]{0,63})', key)
+    if re.fullmatch(r'[A-Za-z0-9_-]{8,128}', key) is None and not (
+            reboot and request['kind'] == 'start' and reboot[2] == target.get('alias')
+            and reboot[1] == document.get('fleet_scope', {}).get('host_id')):
         raise SafeFailure('invalid request revision or idempotency key')
     if request['kind'] in {'create', 'update', 'start', 'stop', 'recover'} and target['resource'] != 'agent':
         raise SafeFailure('requested lifecycle requires an agent')
