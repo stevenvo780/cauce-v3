@@ -21,6 +21,10 @@ services:
       # Setup package for enrolled computers: a path under /run/cauce-fleet/config (the gateway directory below).
       # Empty keeps setup off; the file and its signing key must be uid 1000 0600 before the gateway starts.
       CAUCE_FLEET_HOST_SETUP_CONFIG_FILE: ${CAUCE_FLEET_HOST_SETUP_CONFIG_FILE:-}
+      # Arranque automático tras reiniciar un ordenador enrolado (docs/operacion.md, «Recuperación tras reiniciar
+      # un ordenador enrolado»). Se leen de prod.env: 0 por omisión y la lista vacía excluye a todos los hosts.
+      CAUCE_FLEET_HOST_REBOOT_ENABLED: ${CAUCE_FLEET_HOST_REBOOT_ENABLED:-0}
+      CAUCE_FLEET_HOST_REBOOT_HOSTS: ${CAUCE_FLEET_HOST_REBOOT_HOSTS:-}
     volumes:
       - type: bind
         source: /etc/cauce-v3/fleet-v35/gateway
