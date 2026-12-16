@@ -2,7 +2,7 @@ import { FleetOperationSubmissionSchema, sha256Hex, type FleetOperation, type Fl
 import type { DatabaseClient, DatabasePool } from '../db.js';
 import { assertFleetAuthority, assertFleetTargetAuthority, fleetRequest, lockFleetRevision, recordFleetEvent, resolveFleetAuthority,
   validateFleetTarget, type FleetAuthorityScope } from './fleet-operation-authority.js';
-import { FleetOperationError, publicFleetOperation, type FleetOperationRow } from './fleet-operation-contracts.js';
+import { FleetMaintenanceAuthExpiredError, FleetOperationError, publicFleetOperation, type FleetOperationRow } from './fleet-operation-contracts.js';
 import { FleetOperationExecution } from './fleet-operation-execution.js';
 import { assertFleetHumanAuthority, assertFleetOperationAuthority, loadFleetOrigin } from './fleet-operation-human.js';
 import { assertFleetSealedHostBarrier, loadFleetHostSlices } from './fleet-operation-hosts.js';
@@ -10,7 +10,7 @@ import { lockPreparedFleetRevision } from './fleet-operation-slice.js';
 import type { CompanyAuthoritySource } from './fleet-hosts.js';
 import { fleetCompensationExhausted, fleetRollbackCompleted, fleetRollbackIntent } from './fleet-operation-rollback-intent.js';
 import { fleetReplacementCommit } from './fleet-operation-retirement.js';
-import { preemptUnpreparedMaintenance } from './fleet-operation-maintenance.js';
+import { expireMaintenanceAuth, isMaintenanceOperation, preemptUnpreparedMaintenance } from './fleet-operation-maintenance.js';
 import { assertHostRebootSubmission, hostRebootStorageKey, type HostRebootOrigin } from './fleet-operation-host-reboot.js';
 
 /** Runs inside the enqueue transaction, under the fleet lock, before the operation row exists. */
@@ -152,7 +152,7 @@ export class FleetOperationsRepository extends FleetOperationExecution {
   }
   private async control(tenant: string, alias: string, id: string, expected: number, action: 'cancel' | 'resume', actorSubject?: string): Promise<FleetOperation> {
     if (!Number.isSafeInteger(expected) || expected < 0) throw new FleetOperationError('invalid_input', 'operation version is invalid');
-    return this.transaction(async (client) => {
+    const outcome = await this.transaction(async (client) => {
       await lockFleetRevision(client);
       const row = (await client.query<FleetOperationRow>('SELECT * FROM fleet_operations WHERE id=$1 FOR UPDATE', [id])).rows[0];
       if (!row) throw new FleetOperationError('not_found', 'fleet operation was not found');
@@ -181,6 +181,10 @@ export class FleetOperationsRepository extends FleetOperationExecution {
         } else await validateFleetTarget(client, row.request, this.options.controllerHost, row.desired_revision !== null, this.coordinatorEnabled, this.coordinatorHosts);
         if (row.desired_revision === null) await lockFleetRevision(client, Number(row.expected_revision), row.company_id);
         else await lockPreparedFleetRevision(client, row);
+        if (row.status === 'awaiting_auth' && isMaintenanceOperation(row)
+            && await expireMaintenanceAuth(client, row.executor_host, row.company_id, this.maintenanceAuthTimeoutMs, row.id)) {
+          return new FleetMaintenanceAuthExpiredError();
+        }
         status = 'queued';
       } else status = restoredFailure || (row.status === 'queued' || row.kind === 'recover' && row.desired_revision === null)
         && row.steps.every((step) => step.status === 'pending') ? 'cancelled' : 'cancelling';
@@ -196,5 +200,7 @@ export class FleetOperationsRepository extends FleetOperationExecution {
           ...(actorSubject === undefined ? {} : { actor_subject: actorSubject }) });
       return publicFleetOperation(await loadFleetOrigin(client, next));
     });
+    if (outcome instanceof FleetMaintenanceAuthExpiredError) throw outcome;
+    return outcome;
   }
 }

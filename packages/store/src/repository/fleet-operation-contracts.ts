@@ -8,6 +8,12 @@ export class FleetOperationError extends Error {
   }
 }
 
+export class FleetMaintenanceAuthExpiredError extends FleetOperationError {
+  constructor() {
+    super('conflict', 'maintenance authentication wait expired; cancellation was requested');
+  }
+}
+
 export interface FleetOperationRow {
   id: string; company_id: string; actor_tenant: string; actor_alias: string; actor_subject?: string; acting_company?: string;
   target: FleetOperation['target']; kind: FleetOperation['kind']; request: FleetOperationRequest;

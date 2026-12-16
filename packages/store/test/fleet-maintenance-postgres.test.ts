@@ -6,7 +6,7 @@ import { CauceRepository, enqueueHostMaintenance, FLEET_COMPENSATION_MAX_ATTEMPT
   withTransaction, type DatabaseClient, type DatabasePool, type FleetOperationClaim, type HostMaintenanceIdentity } from '../src/index.js';
 import { insertDelivery } from '../src/repository/messages/_insert.js';
 import { agentContextReconcileLockKey } from '../src/repository/agent-context-lock.js';
-import { fleetSteps } from '../src/repository/fleet-operation-authority.js';
+import { fleetSteps, lockFleetRevision } from '../src/repository/fleet-operation-authority.js';
 import { startTestCaseDatabase, startTestDatabase, type EmptyTestDatabase, type TestDatabase } from '../../../tests/helpers/postgres.js';
 import { seedFleetHuman } from './fleet-human-postgres.fixtures.js';
 import { preparePostgresSuite } from './postgres-suite.js';
@@ -126,6 +126,25 @@ async function ageAuthWait(id: string, minutes: number): Promise<void> {
     await client.query('ALTER TABLE fleet_operation_events ENABLE TRIGGER fleet_events_history');
   });
 }
+async function expectAuthTimeout(id: string, status = 'cancelling'): Promise<void> {
+  const operation = await pool.query(`SELECT status, cancel_requested FROM fleet_operations WHERE id=$1`, [id]);
+  expect(operation.rows).toEqual([{ status, cancel_requested: true }]);
+  const events = await pool.query(`SELECT event, metadata FROM fleet_operation_events
+    WHERE operation_id=$1 AND event IN ('cancel_requested','resumed')`, [id]);
+  expect(events.rows).toEqual([{ event: 'cancel_requested', metadata: { reason: 'maintenance_auth_timeout' } }]);
+}
+async function compensateAuthTimeout(cleanup: FleetOperationClaim) {
+  const { compensation_snapshot: snapshot } = await repository.execution(cleanup);
+  const [slice] = await repository.hostSlices(cleanup);
+  if (!snapshot || !slice) throw new Error('maintenance compensation is not sealed');
+  const binding = { snapshot_sha256: snapshot.snapshot_sha256, original_container_id: 'e'.repeat(64),
+    checkpoint_sha256: 'f'.repeat(64), authority_sha256: 'a'.repeat(64) };
+  const runtime_digest = fleetReplacementRuntimeDigest(binding);
+  const proof: FleetEvidence = { stopped_verified: true, revocation_verified: true, runtime_digest,
+    replacement_restored: { ...binding, runtime_digest, shared_authority_preserved: true, created_authority_revoked: true } };
+  await repository.completeHostStep(cleanup, 'compensate', slice.host_id, slice.target_sha256, proof);
+  return repository.compensate(cleanup, proof);
+}
 const agent = async () => (await pool.query<{ enabled: boolean; lifecycle_state: string; primary_account_id: string; model_id: string }>(
   "SELECT enabled,lifecycle_state,primary_account_id,model_id FROM agents WHERE tenant_id='Steven' AND alias='maintenance_agent'")).rows[0];
 const foreignRevision = () => pool.query(`INSERT INTO config_revisions(actor_tenant,actor_alias,operation,inverse_operation,summary)
@@ -231,24 +250,58 @@ describe('durable host maintenance', () => {
     const cleanup = await repository.claim('timeout-worker', identity.host_id, 30_000, identity.company_id);
     expect(cleanup?.operation).toMatchObject({ id: waiting.id, status: 'cancelling' });
     if (!cleanup) throw new Error('expired maintenance claim absent');
-    const timeout = await pool.query<{ metadata: unknown }>(`SELECT metadata FROM fleet_operation_events
-      WHERE operation_id=$1 AND event='cancel_requested'`, [waiting.id]);
-    expect(timeout.rows).toEqual([{ metadata: { reason: 'maintenance_auth_timeout' } }]);
+    await expectAuthTimeout(waiting.id);
     expect(await repository.claim('another-worker', identity.host_id)).toBeNull();
-    const { compensation_snapshot: snapshot } = await repository.execution(cleanup);
-    const [slice] = await repository.hostSlices(cleanup);
-    if (!snapshot || !slice) throw new Error('maintenance compensation is not sealed');
-    const binding = { snapshot_sha256: snapshot.snapshot_sha256, original_container_id: 'e'.repeat(64),
-      checkpoint_sha256: 'f'.repeat(64), authority_sha256: 'a'.repeat(64) };
-    const runtime_digest = fleetReplacementRuntimeDigest(binding);
-    const proof: FleetEvidence = { stopped_verified: true, revocation_verified: true, runtime_digest,
-      replacement_restored: { ...binding, runtime_digest, shared_authority_preserved: true, created_authority_revoked: true } };
-    await repository.completeHostStep(cleanup, 'compensate', slice.host_id, slice.target_sha256, proof);
-    expect((await repository.compensate(cleanup, proof)).status).toBe('cancelled');
+    expect(await compensateAuthTimeout(cleanup)).toMatchObject({ status: 'cancelled' });
     expect(await agent()).toMatchObject({ enabled: true, lifecycle_state: 'ready' });
     const next = (await enqueue()).operations[0];
     expect(next?.target).toMatchObject({ alias: 'next_agent' });
     expect((await claim()).operation.id).toBe(next?.id);
+  });
+  it.each([29, 31])('resumes only a current authentication wait (%i minutes old)', async minutes => {
+    await enqueue();
+    const { operation } = await awaitProviderAuth(await claim());
+    await ageAuthWait(operation.id, minutes);
+    const resumed = repository.resume('Steven', 'maintenance_operator', operation.id, operation.version, subject);
+    if (minutes < 30) {
+      await expect(resumed).resolves.toMatchObject({ id: operation.id, status: 'queued' });
+      expect((await claim()).operation).toMatchObject({ id: operation.id, status: 'running' });
+    } else {
+      await expect(resumed).rejects.toMatchObject({ code: 'conflict' });
+      await expect(resumed).rejects.toThrow(/authentication.*expired/u);
+      await expectAuthTimeout(operation.id);
+    }
+  });
+  it.each(['claim', 'resume'] as const)('expires exactly once with %s first in the fleet lock queue', async first => {
+    await enqueue();
+    const { operation } = await awaitProviderAuth(await claim());
+    await ageAuthWait(operation.id, 31);
+    const claimExpired = () => repository.claim('timeout-worker', identity.host_id);
+    const resumeExpired = () => repository.resume('Steven', 'maintenance_operator', operation.id, operation.version, subject);
+    let claimed: ReturnType<typeof claimExpired> | undefined;
+    let resumed: ReturnType<typeof resumeExpired> | undefined;
+    try {
+      await withTransaction(pool, async client => {
+        await lockFleetRevision(client);
+        const pid = (await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
+        if (pid === undefined) throw new Error('fleet lock holder absent');
+        if (first === 'claim') { claimed = claimExpired(); void claimed.catch(() => undefined); }
+        else { resumed = resumeExpired(); void resumed.catch(() => undefined); }
+        const firstPid = await blockedBy(pid);
+        if (first === 'claim') { resumed = resumeExpired(); void resumed.catch(() => undefined); }
+        else { claimed = claimExpired(); void claimed.catch(() => undefined); }
+        await blockedBy(firstPid);
+      });
+      if (!resumed || !claimed) throw new Error('concurrent operations absent');
+      await expect(resumed).rejects.toMatchObject({ code: 'conflict' });
+      const cleanup = await claimed;
+      expect(cleanup?.operation).toMatchObject({ id: operation.id, status: 'cancelling' });
+      if (!cleanup) throw new Error('expired maintenance claim absent');
+      expect(await compensateAuthTimeout(cleanup)).toMatchObject({ status: 'cancelled' });
+      await expectAuthTimeout(operation.id, 'cancelled');
+    } finally {
+      await Promise.allSettled([claimed, resumed]);
+    }
   });
   it('releases the maintenance slot on exhaustion and gives a human retry precedence over the next queued agent', async () => {
     await enqueue();

@@ -107,6 +107,25 @@ corregir hacia delante o restaurar la BD (paso 3 del rollback). `up`, refresco o
 `prod.env` ya tiene los pins nuevos y `prod.env.pre-deploy-<STAMP>` los anteriores: pasar a rollback
 (tampoco automático: el script solo imprime la receta, no la ejecuta).
 
+### Cerrar operaciones de flota antes de revertir
+
+1. Suspende la admisión de operaciones nuevas y la programación automática de mantenimiento en
+   todos los hosts. Mantén los gateways y ejecutores de la release nueva disponibles para cerrar las
+   operaciones que ya existen. Guarda el respaldo aprobado y los digests de las releases.
+2. Inventaría por empresa y host las operaciones en curso, incluidas las que tienen
+   `desired_revision`, las esperas `awaiting_auth` y las cancelaciones `cancelling`. Revisa también
+   las fallidas con una compensación o un retiro pendiente. Registra el identificador, el estado y el
+   último evento de cada una.
+3. Con la release nueva, termina cada operación admitida o solicita su cancelación desde la
+   consola. Para una espera de autenticación, completa la autenticación dentro del plazo aplicable
+   o cancela y deja que el ejecutor compense. Atiende las compensaciones agotadas y completa los
+   retiros pendientes. Comprueba en los eventos y recibos de host que cada operación quedó
+   `succeeded` o `cancelled`, o que cualquier fallo quedó cerrado sin efectos por reconciliar.
+   Si quedan arriendos, esperas, retiros o compensaciones pendientes, detén la reversión.
+4. Con el cierre verificado, aplica el `git revert` y restaura los pins e imágenes previos según la
+   receta de abajo. Verifica la versión de todos los gateways y ejecutores y el estado de la flota
+   antes de volver a admitir operaciones y reactivar el mantenimiento.
+
 **Rollback exacto** (nunca `docker compose down`: pararía postgres antes de restaurar):
 ```bash
 # 1. Parar todo menos postgres (los servicios de aplicación que el compose declare activos)
@@ -174,6 +193,15 @@ V4 ya está desplegado según `deploy/HISTORIAL.md`. Las actualizaciones usan `d
 **Despliegue en un solo comando.** `.delegados/v4/desplegar-rapido.sh <N>` encadena el procedimiento. Mientras corre el gate (`corte.sh`) prepara en paralelo, sin efecto hasta que el recibo sea verde, las comprobaciones previas y el backup del VPS y el paquete de ordenadores. Con el gate verde: comprueba el recibo, sube el bundle y promueve el paquete, clona en el VPS, ejecuta `deploy.sh` y registra la fila en `deploy/HISTORIAL.md`, instala la configuración de preparación de ordenadores, la comprueba con un preflight y solo entonces reinicia el gateway hasta que esté sano, actualiza controlador y enclave, instala el CLI en el segundo servidor y prepara sus identidades. Un preflight rojo restaura la configuración previa y no reinicia el gateway. Con un segundo argumento reanuda un candidato cuyo gate ya fue verde. Termina con la higiene de disco de [Disco lleno por despliegues](#disco-lleno-por-despliegues).
 
 **Controlador y enclave.** El controlador tiene que estar activo antes de `deploy.sh`. El directorio del socket se crea antes; después del `up` se actualiza el controlador a la release del commit desplegado y solo entonces se instala el enclave desde el export de esa release. Hasta ese paso, un enclave que ya existiera sigue en la release anterior. Orden, preflight y reversión: [Enclave de autoridad firmada de la flota](#enclave-de-autoridad-firmada-de-la-flota).
+
+**Cambio del turno de mantenimiento.** Antes de continuar, retira o drena **todos** los gateways de
+la release anterior. Suspende el mantenimiento y la admisión de operaciones de flota durante el
+cambio. Retira las instancias antiguas del tráfico y verifica que hayan terminado sus solicitudes
+en curso y que ni los hosts ni el controlador puedan usarlas para reclamar operaciones. Un solo
+gateway antiguo puede eludir el turno nuevo aunque los demás ya estén actualizados. Confirma el
+digest nuevo en todas las instancias que atienden la flota antes de reabrir la admisión y reactivar
+el mantenimiento. Para volver a la release anterior, primero
+[cierra las operaciones pendientes](#cerrar-operaciones-de-flota-antes-de-revertir).
 
 **Contenedores de agentes tras el despliegue.** El despliegue recrea gateway y consola; no recrea por sí mismo los contenedores de los agentes. Cada agente sigue con la imagen que tenía hasta su siguiente operación de flota: esa operación detecta la imagen o el release nuevos y recrea el contenedor conservando volúmenes, sesión del proveedor y ampliaciones, con el contenedor anterior como respaldo hasta que el reemplazo se valida. Si una operación que espera login sobre el contenedor anterior registra `RUNTIME_DRIFT`, permanece en `awaiting_auth` y permite **Iniciar sesión**: el login prepara o recrea el contenedor antes de abrir el terminal. Tras verificar la cuenta, la ficha reanuda la operación; si el panel de la operación pide **Reanudar**, púlsalo. Durante el reinicio del gateway la consola muestra «Reconectando con el servidor…» unos segundos: es el reintento automático de las lecturas, no una caída que haya que recargar a mano. Si al limpiar una sesión el helper encuentra montajes del release anterior, solo los acepta si ese release sigue siendo íntegro y de solo lectura; en caso contrario la limpieza se detiene con `STOP_UNCONFIRMED` y el perfil queda reservado hasta confirmar la parada. Diagnóstico: [diagnóstico de login](v4-autenticacion-runtime.md#diagnóstico-de-login-de-agente-para-operadores).
 

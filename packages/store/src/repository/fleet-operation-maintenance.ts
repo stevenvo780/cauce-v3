@@ -180,16 +180,19 @@ export async function cancelStaleMaintenance(client: DatabaseClient, row: FleetO
   if (next) await recordFleetEvent(client, row.id, Number(next.version), 'cancelled', { maintenance_skipped: 'revision_changed' });
   return true;
 }
-export async function expireMaintenanceAuth(client: DatabaseClient, host: string, company: string | null, timeoutMs: number): Promise<void> {
+export async function expireMaintenanceAuth(client: DatabaseClient, host: string, company: string | null, timeoutMs: number,
+  operationId: string | null = null): Promise<boolean> {
   const { rows } = await client.query<{ id: string; version: string }>(`UPDATE fleet_operations operation
     SET status='cancelling',cancel_requested=true,error=NULL,version=version+1,updated_at=clock_timestamp()
     WHERE operation.executor_host=$1 AND ($2::text IS NULL OR operation.company_id=$2)
+      AND ($4::uuid IS NULL OR operation.id=$4)
       AND operation.kind='update' AND operation.status='awaiting_auth' AND operation.worker_id IS NULL
       AND EXISTS (SELECT 1 FROM (${queuedOriginSql('operation')}) origin WHERE origin.metadata->>'actor_subject' LIKE 'host:%')
       AND (SELECT created_at FROM fleet_operation_events WHERE operation_id=operation.id AND event='awaiting_auth'
         ORDER BY id DESC LIMIT 1)<=clock_timestamp()-$3::integer*interval '1 millisecond'
-    RETURNING id,version`, [host, company, timeoutMs]);
+    RETURNING id,version`, [host, company, timeoutMs, operationId]);
   for (const row of rows) await recordFleetEvent(client, row.id, Number(row.version), 'cancel_requested', { reason: 'maintenance_auth_timeout' });
+  return rows.length > 0;
 }
 export async function preemptUnpreparedMaintenance(client: DatabaseClient, company: string, target: FleetTarget,
   actor: { tenant_id: string; alias: string; actor_subject: string; request_sha256: string }): Promise<void> {

@@ -1,7 +1,7 @@
 import { normalize } from 'node:path';
 import { z } from 'zod';
 import type { FleetCapability, FleetOperationRequest } from '@cauce/protocol';
-import { FleetOperationError, FleetOperationsRepository, HOST_REBOOT_ACTOR, HOST_REBOOT_ALIAS, assertFleetAuthority, fleetHostAvailability,
+import { FleetMaintenanceAuthExpiredError, FleetOperationError, FleetOperationsRepository, HOST_REBOOT_ACTOR, HOST_REBOOT_ALIAS, assertFleetAuthority, fleetHostAvailability,
   lockFleetRevision, withTransaction, type CompanyAuthoritySource, type DatabaseClient, type DatabasePool, type HostRebootOrigin } from '@cauce/store';
 import { assertFleetPlacement, assertFleetProviderAccount } from '../console/fleet-capability.js';
 import { displayFleetOperation } from '../console/fleet-operation-display.js';
@@ -125,13 +125,23 @@ export async function configuredFleetGateway(pool: DatabasePool, capability: Fle
       display: operation=>displayFleetOperation(pool,operation),
       list: scoped.list.bind(scoped), listRecent: scoped.listRecent.bind(scoped), get: scoped.get.bind(scoped),
       cancel: scoped.cancel.bind(scoped),
-      resume: async (tenant,alias,id,expected,subject)=>withTransaction(pool,async client=>{
-        await lockFleetRevision(client);
-        const operation=await scoped.forTransaction(client).get(tenant,alias,id,subject);
-        const stored=(await client.query<{request:FleetOperationRequest}>('SELECT request FROM fleet_operations WHERE id=$1',[operation.id])).rows[0];
-        if (!stored) throw new FleetOperationError('not_found','fleet operation was not found');
-        return (await approved(client,tenant,alias,stored.request,subject,source)).resume(tenant,alias,id,expected,subject);
-      }),
+      resume: async (tenant,alias,id,expected,subject)=>{
+        const outcome=await withTransaction(pool,async client=>{
+          await lockFleetRevision(client);
+          const operation=await scoped.forTransaction(client).get(tenant,alias,id,subject);
+          const stored=(await client.query<{request:FleetOperationRequest}>('SELECT request FROM fleet_operations WHERE id=$1',[operation.id])).rows[0];
+          if (!stored) throw new FleetOperationError('not_found','fleet operation was not found');
+          const active=await approved(client,tenant,alias,stored.request,subject,source);
+          try { return await active.resume(tenant,alias,id,expected,subject); }
+          catch (error) {
+            // Deliver this conflict after committing the expiration and its event.
+            if (error instanceof FleetMaintenanceAuthExpiredError) return error;
+            throw error;
+          }
+        });
+        if (outcome instanceof FleetMaintenanceAuthExpiredError) throw outcome;
+        return outcome;
+      },
       preview: async (tenant,alias,input,subject)=>withTransaction(pool,async client=>
         (await approved(client,tenant,alias,input,subject,source)).preview(tenant,alias,input,subject)),
       enqueue: async (tenant,alias,input,subject)=>withTransaction(pool,async client=>

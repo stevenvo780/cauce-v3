@@ -35,7 +35,7 @@ export const FLEET_STEP_MAX_MS = 30 * 60_000;
 export abstract class FleetOperationClaims {
   private readonly stepMaxMs: number;
   constructor(protected readonly pool: DatabasePool, private readonly transactionClient?: DatabaseClient, stepMaxMs = FLEET_STEP_MAX_MS,
-    private readonly maintenanceAuthTimeoutMs = FLEET_MAINTENANCE_AUTH_TIMEOUT_MS) {
+    protected readonly maintenanceAuthTimeoutMs = FLEET_MAINTENANCE_AUTH_TIMEOUT_MS) {
     if (!Number.isSafeInteger(stepMaxMs) || stepMaxMs < 1000 || stepMaxMs > 86_400_000) {
       throw new FleetOperationError('invalid_input', 'fleet step duration bound is invalid');
     }
