@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import pathlib
 import sys
 import tempfile
@@ -16,6 +17,7 @@ import fleet_executor_image as image  # noqa: E402
 import fleet_executor_rebind as rebind  # noqa: E402
 import fleet_executor_resume as resume  # noqa: E402
 import fleet_executor_runtime as runtime  # noqa: E402
+import fleet_executor_sidecars as sidecars  # noqa: E402
 import fleet_executor_steps as steps  # noqa: E402
 import fleet_executor_update_resume as update_resume  # noqa: E402
 from fleet_executor_policy import SafeFailure, approve_agent  # noqa: E402
@@ -177,6 +179,38 @@ class UpdateResumePreflightTest(unittest.TestCase):
         self.proof.assert_not_called()
 
 
+class SidecarDocker(FakeDocker):
+    def __init__(self):
+        super().__init__()
+        self.networks = {}
+
+    def __call__(self, *arguments):
+        if arguments[0] == 'rm' and arguments[-1] in self.containers:
+            self.calls.append(arguments)
+            del self.containers[arguments[-1]]
+            return b''
+        if arguments[0] != 'network':
+            return super().__call__(*arguments)
+        self.calls.append(arguments)
+        action, reference = arguments[1:3]
+        if action == 'ls':
+            return '\n'.join(self.networks).encode()
+        name = next(name for name, row in self.networks.items() if reference in (name, row['Id']))
+        if action == 'inspect':
+            return json.dumps([self.networks[name]]).encode()
+        if action == 'disconnect':
+            target = arguments[3]
+            row = self.containers[target if target in self.containers else self.by_id(target)]
+            del row['NetworkSettings']['Networks'][name]
+        elif action == 'rm':
+            if any(name in row['NetworkSettings']['Networks'] for row in self.containers.values()):
+                raise SafeFailure('network has active endpoints')
+            del self.networks[name]
+        else:
+            raise AssertionError(arguments)
+        return b''
+
+
 class SshExtensionUpdateTest(ReleaseFixture):
     def setUp(self):
         super().setUp()
@@ -193,7 +227,7 @@ class SshExtensionUpdateTest(ReleaseFixture):
                             'parameters': {'placement': {**placement, 'mode': 'container'}, 'harness_id': 'codex',
                                 'runtime_key': self.agent['runtime_key'], 'primary_room_id': self.previous['primary_room_id'],
                                 'extensions': self.extensions}}}
-        self.docker = FakeDocker()
+        self.docker = SidecarDocker()
         self.enterContext(mock.patch.object(container, 'checked_command', lambda command, **_options: self.docker(*command[1:])))
         self.observed = container.create_container(self.policy, self.previous)
         self.docker('start', self.observed['Id'])
@@ -233,6 +267,12 @@ class SshExtensionUpdateTest(ReleaseFixture):
         self.assertEqual(container.inspect_container(self.name)['Id'], self.observed['Id'])
         self.assertFalse(any(call[:2] == ('helper', 'stop') or call[0] == 'rm' for call in self.docker.calls))
 
+    def test_recreation_refuses_an_unlabelled_runtime_before_any_effect(self):
+        self.docker.containers[self.name]['Config']['Labels'] = None
+        with self.assertRaisesRegex(SafeFailure, 'container image or ownership labels differ'):
+            container.recreate_extensions(self.policy, self.previous, self.executor.agent())
+        self.assertFalse(any(call[:2] == ('helper', 'stop') or call[0] == 'rm' for call in self.docker.calls))
+
     def test_recreation_removes_only_the_container_that_passed_teardown(self):
         owner = container.expected_labels(self.policy, {**self.previous, 'tenant_id': 'ForeignTenant'})
         old_id = self.observed['Id']
@@ -260,6 +300,94 @@ class SshExtensionUpdateTest(ReleaseFixture):
         interrupted = steps.Executor(self.policy, self.context)
         self.assertIs(interrupted.journal['runtime_recreation_attempted'], True)
         self.assertNotIn('runtime_launch_attempted', interrupted.journal)
+
+    def prepare_sidecar_recovery(self, *, attempted):
+        self.previous['extensions'] = [{'type': 'browser', 'mode': 'sidecar'}]
+        self.context['operation_id'] = str(uuid.uuid4())
+        self.executor = steps.Executor(self.policy, self.context)
+        self.docker('rm', '-f', self.observed['Id'])
+        name = self.name + '-sidecars'
+        self.docker.networks[name] = {'Id': 'f' * 64, 'Labels': sidecars.labels_for(self.policy, self.previous, 'network')}
+        if attempted:
+            self.executor.journal['runtime_recreation_attempted'] = True
+            self.executor.save()
+        self.enterContext(mock.patch.object(steps.Executor, 'generation'))
+        self.enterContext(mock.patch.object(steps, 'start', return_value={'runtime_digest': 'e' * 64}))
+        return name, steps.Executor(self.policy, self.context)
+
+    def test_recreation_refuses_a_foreign_runtime_that_appears_after_observing_absence(self):
+        network, resumed = self.prepare_sidecar_recovery(attempted=True)
+        proxy = self.name + '-docker-proxy'
+        self.docker.add(proxy, sidecars.labels_for(self.policy, self.previous, 'docker'), [], running=True)
+        observe_network = sidecars.network_observed
+
+        def occupy(name):
+            observed = observe_network(name)
+            row = self.docker.add(self.name, {'cauce.fleet.owner': 'foreign'}, [], running=True)
+            row['NetworkSettings']['Networks'][network] = {'NetworkID': observed['Id']}
+            return observed
+
+        with mock.patch.object(sidecars, 'network_observed', side_effect=occupy):
+            with self.assertRaisesRegex(SafeFailure, 'container.*another owner'):
+                resumed.perform('runtime')
+        self.assertTrue(self.docker.containers[self.name]['State']['Running'])
+        self.assertIn(network, self.docker.containers[self.name]['NetworkSettings']['Networks'])
+        self.assertIn(proxy, self.docker.containers)
+        self.assertIn(network, self.docker.networks)
+        self.assertFalse(any(call[:2] == ('network', 'disconnect') for call in self.docker.calls))
+
+    def test_recreation_after_removal_cleans_owned_sidecars_by_id(self):
+        network, resumed = self.prepare_sidecar_recovery(attempted=True)
+        network_id = self.docker.networks[network]['Id']
+        browser = self.name + '-browser'
+        owned = self.docker.add(browser, sidecars.labels_for(self.policy, self.previous, 'browser'), [], running=True)
+        owned['NetworkSettings']['Networks'][network] = {'NetworkID': network_id}
+
+        self.assertEqual(resumed.perform('runtime'), {'evidence': {'runtime_digest': 'e' * 64}})
+        self.assertNotIn(browser, self.docker.containers)
+        self.assertNotIn(network, self.docker.networks)
+        self.assertIn(('rm', '-f', owned['Id']), self.docker.calls)
+        self.assertIn(('network', 'rm', network_id), self.docker.calls)
+
+    def test_recreation_disconnects_an_owned_runtime_by_both_validated_ids(self):
+        network, resumed = self.prepare_sidecar_recovery(attempted=True)
+        observe_network = sidecars.network_observed
+        labels = container.expected_labels(self.policy, self.previous)
+
+        def observe_with_runtime(name):
+            observed = observe_network(name)
+            owned = self.docker.add(self.name, labels, [], running=True)
+            owned['NetworkSettings']['Networks'][network] = {'NetworkID': observed['Id']}
+            return observed
+
+        with mock.patch.object(sidecars, 'network_observed', side_effect=observe_with_runtime):
+            resumed.perform('runtime')
+        owned = self.docker.containers[self.name]
+        self.assertNotIn(network, owned['NetworkSettings']['Networks'])
+        self.assertIn(('network', 'disconnect', 'f' * 64, owned['Id']), self.docker.calls)
+
+    def test_recreation_without_an_attempt_does_not_purge_when_the_runtime_is_absent(self):
+        network, current = self.prepare_sidecar_recovery(attempted=False)
+        self.assertEqual(current.perform('runtime'), {'evidence': {'runtime_digest': 'e' * 64}})
+        self.assertIn(network, self.docker.networks)
+        self.assertNotIn('runtime_recreation_attempted', current.journal)
+
+    def test_scoped_sidecar_cleanup_preserves_a_runtime_from_another_operation(self):
+        agent = {**self.previous, '_operation_id': str(uuid.uuid4())}
+        network = self.name + '-sidecars'
+        network_id = 'f' * 64
+        self.docker.networks[network] = {'Id': network_id, 'Labels': sidecars.labels_for(self.policy, agent, 'network')}
+        attached = self.docker.containers[self.name]['NetworkSettings']['Networks']
+        attached[network] = {'NetworkID': network_id}
+        with self.assertRaisesRegex(SafeFailure, 'agent container has another owner'):
+            sidecars.purge_sidecars(self.policy, agent)
+        self.assertIn(network, attached)
+        self.assertIn(network, self.docker.networks)
+
+        del attached[network]
+        self.assertEqual(sidecars.purge_sidecars(self.policy, agent), {'removed': [{'type': 'network', 'name': network}]})
+        self.assertNotIn(network, self.docker.networks)
+        self.assertEqual(self.docker.containers[self.name]['Id'], self.observed['Id'])
 
 
 class UntouchedRestorationTest(ReleaseFixture):

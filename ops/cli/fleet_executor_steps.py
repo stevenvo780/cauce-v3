@@ -351,6 +351,10 @@ class Executor:
         self.save()
         return {'certificate_fingerprint': proof['certificate_fingerprint']}
 
+    def record_runtime_recreation(self) -> None:
+        self.journal['runtime_recreation_attempted'] = True
+        self.save()
+
     def runtime(self):
         if self.context['request']['kind'] == 'start':
             if 'generation' not in self.journal:
@@ -363,19 +367,20 @@ class Executor:
             previous = [row for row in self.context['previous_agents'] if row.get('tenant_id') == agent['tenant_id'] and row.get('alias') == agent['alias']]
             if len(previous) != 1:
                 raise SafeFailure('update requires the original runtime placement')
-            if previous[0].get('runtime_key') != agent['runtime_key']:
+            previous_agent = previous[0]
+            if previous_agent.get('runtime_key') != agent['runtime_key']:
                 raise SafeFailure('update cannot replace the physical runtime identity')
             if not self.previous_runtime_started():
-                self.stop_placement(previous[0])
-                self.close_previous_tui(previous[0], capture=True)
-                if previous[0].get('extensions', []) != agent.get('extensions', []) and previous[0].get('runtime_mode') == 'container' \
-                        and agent['runtime_mode'] == 'container' and previous[0].get('container_name') == agent['container_name']:
-                    self.journal['runtime_recreation_attempted'] = True
-                    self.save()
-            if self.journal.get('runtime_recreation_attempted') is True \
-                    and self.journal.get('runtime_launch_attempted') is not True and 'runtime' not in self.journal:
+                self.stop_placement(previous_agent)
+                self.close_previous_tui(previous_agent, capture=True)
+            if self.journal.get('runtime_launch_attempted') is not True and 'runtime' not in self.journal \
+                    and previous_agent.get('extensions', []) != agent.get('extensions', []) \
+                    and previous_agent.get('runtime_mode') == agent['runtime_mode'] == 'container' \
+                    and previous_agent.get('container_name') == agent['container_name']:
                 from fleet_executor_container import recreate_extensions
-                recreate_extensions(self.policy, previous[0], agent)
+                recreate_extensions(self.policy, previous_agent, agent,
+                                    recreation_attempted=self.journal.get('runtime_recreation_attempted') is True,
+                                    record_attempt=self.record_runtime_recreation)
         elif self.context['request']['kind'] == 'start' and 'runtime' not in self.journal:
             self.stop()
         if self.context['request']['kind'] == 'update':

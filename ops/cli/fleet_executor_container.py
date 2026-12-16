@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Callable
 
 from fleet_executor_policy import (
     DEFAULT_PIDS,
@@ -278,8 +279,7 @@ def validate_container(policy: dict, agent: dict, observed: dict, binds: dict | 
         from fleet_executor_legacy import validate_shared_observation
         validate_shared_observation(policy, agent, observed)
         return
-    if observed.get('Image') != placement['image'] or not all(observed['Config']['Labels'].get(key) == value
-        for key, value in expected_labels(policy, agent).items()):
+    if observed.get('Image') != placement['image'] or not ownership_labels_match(policy, agent, observed):
         raise SafeFailure('container image or ownership labels differ')
     if observed['Config']['Labels'].get(EXTENSIONS_LABEL) != extensions_label(agent):
         raise SafeFailure('container declared extensions differ')
@@ -415,7 +415,8 @@ def ensure_container(policy: dict, agent: dict, operation_id: str | None = None)
     return observed
 
 
-def recreate_extensions(policy: dict, previous: dict, desired: dict) -> None:
+def recreate_extensions(policy: dict, previous: dict, desired: dict, *, recreation_attempted: bool = False,
+                        record_attempt: Callable[[], None] | None = None) -> None:
     previous, desired = approve_agent(policy, previous), approve_agent(policy, desired)
     approve_extensions(policy, desired)
     fallback_volume_ready(policy, desired)
@@ -431,9 +432,13 @@ def recreate_extensions(policy: dict, previous: dict, desired: dict) -> None:
         except SafeFailure:
             pass
         stop_running_adapter(teardown_agent(policy, previous, observed), observed)
+        if not recreation_attempted and record_attempt is not None:
+            record_attempt()
         docker('rm', '-f', observed['Id'])
         if inspect_container(previous['container_name']) is not None:
             raise SafeFailure('previous container removal was not observed')
+    elif not recreation_attempted:
+        return
     purge_sidecars(policy, previous)
     before, after = pairing(previous), pairing(desired)
     if before and before['server'] and not (after and after['server'] and after['volume'] == before['volume']):

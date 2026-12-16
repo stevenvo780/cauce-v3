@@ -378,35 +378,38 @@ def ensure_sidecars(policy: dict, agent: dict) -> dict:
     return validate_sidecars(policy, agent)
 
 
-def remove_container(name: str, labels: dict) -> dict | None:
-    observed = inspect_container(name)
-    if observed is None:
-        return None
-    if not owned(observed, labels):
-        raise SafeFailure('existing sidecar has another owner')
-    docker('rm', '-f', name)
-    return {'type': 'container', 'name': name}
-
-
 def purge_sidecars(policy: dict, agent: dict) -> dict:
     if not isinstance(agent.get('container_name'), str) or NAME.fullmatch(agent['container_name']) is None:
         raise SafeFailure('sidecar container name is not canonical')
     base = agent['container_name']
     names = {'network': base + '-sidecars', 'proxy': base + '-docker-proxy', 'chromium': base + '-browser'}
-    removed = []
+    containers = []
     for name, role in ((names['proxy'], 'docker'), (names['chromium'], 'browser')):
-        row = remove_container(name, labels_for(policy, agent, role))
-        if row is not None:
-            removed.append(row)
+        observed = inspect_container(name)
+        if observed is not None:
+            require_owned(name, observed, labels_for(policy, agent, role))
+            containers.append((name, observed['Id']))
     network = network_observed(names['network'])
+    network_id = None
     if network is not None:
         network_labels = labels_for(policy, agent, 'network')
         if not all((network.get('Labels') or {}).get(key) == value for key, value in network_labels.items()):
             raise SafeFailure('existing sidecar network has another owner')
-        agent_container = inspect_container(agent['container_name'])
-        attached = ((agent_container or {}).get('NetworkSettings') or {}).get('Networks') or {}
-        if agent_container is not None and names['network'] in attached:
-            docker('network', 'disconnect', names['network'], agent['container_name'])
-        docker('network', 'rm', names['network'])
+        network_id = network['Id']
+    agent_container = inspect_container(base)
+    attached = ((agent_container or {}).get('NetworkSettings') or {}).get('Networks') or {}
+    disconnect = network_id is not None and any(row.get('NetworkID') == network_id for row in attached.values())
+    if agent_container is not None:
+        runtime_agent = agent if disconnect else {**agent, '_operation_id': None}
+        if not owned(agent_container, ownership(policy, runtime_agent)):
+            raise SafeFailure('existing agent container has another owner')
+    removed = []
+    for name, container_id in containers:
+        docker('rm', '-f', container_id)
+        removed.append({'type': 'container', 'name': name})
+    if network_id is not None:
+        if disconnect:
+            docker('network', 'disconnect', network_id, agent_container['Id'])
+        docker('network', 'rm', network_id)
         removed.append({'type': 'network', 'name': names['network']})
     return {'removed': removed}
