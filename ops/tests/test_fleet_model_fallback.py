@@ -5,6 +5,7 @@ import json
 import pathlib
 import sys
 import unittest
+import uuid
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -12,6 +13,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'container-
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'cli'))
 import fleet_executor_container as container  # noqa: E402
 import fleet_executor_policy as policy_module  # noqa: E402
+import fleet_executor_steps as steps  # noqa: E402
 import fleet_model_fallback as fallback  # noqa: E402
 from fleet_policy_paths import SafeFailure  # noqa: E402
 from test_fleet_executor_rebind import FakeDocker, ReleaseFixture  # noqa: E402
@@ -164,6 +166,41 @@ class ModelFallbackContainerShapeTest(ReleaseFixture):
         with mock.patch.object(container, 'stop_container'), mock.patch.object(container, 'purge_sidecars', return_value={}):
             container.recreate_extensions(self.policy, server, plain)
         self.assertNotIn(self.volume, self.docker.volumes)
+
+    def test_runtime_resumes_sidecar_and_volume_cleanup_after_container_removal(self):
+        observed = self.create('muse')
+        server = self.agents['muse']
+        previous = {key: value for key, value in server.items() if key != '_placement'}
+        previous['primary_room_id'] = 'fixture-room'
+        target = {'resource': 'agent', 'tenant_id': server['tenant_id'], 'alias': server['alias']}
+        placement = {key: server[key] for key in ('host_id', 'container_name', 'runtime_user', 'systemd_user',
+                                                  'home_directory', 'state_directory')}
+        context = {'operation_id': str(uuid.uuid4()), 'previous_agents': [previous], 'fenced_targets': [target],
+                   'desired_memberships': [], 'request': {'kind': 'update', 'target': target, 'parameters': {
+                       'placement': {**placement, 'mode': 'container'}, 'harness_id': 'muse',
+                       'runtime_key': server['runtime_key'], 'primary_room_id': previous['primary_room_id'], 'extensions': []}}}
+
+        def start(policy, desired, *, operation_id):
+            self.assertNotIn(self.volume, self.docker.volumes)
+            container.ensure_container(policy, desired, operation_id=operation_id)
+            return {'runtime_digest': 'e' * 64}
+
+        with mock.patch.object(steps.Executor, 'generation'), mock.patch.object(steps, 'stop') as stop, \
+                mock.patch.object(container, 'purge_sidecars', side_effect=SafeFailure('interrupted after removal')) as purge, \
+                mock.patch.object(steps, 'start', side_effect=start):
+            with self.assertRaisesRegex(SafeFailure, 'interrupted after removal'):
+                steps.Executor(self.policy, context).perform('runtime')
+            self.assertIsNone(container.inspect_container(server['container_name']))
+            self.assertIn(self.volume, self.docker.volumes)
+            resumed = steps.Executor(self.policy, context)
+            self.assertIs(resumed.journal['runtime_recreation_attempted'], True)
+            purge.side_effect = None
+            purge.return_value = {}
+            self.assertEqual(resumed.perform('runtime'), {'evidence': {'runtime_digest': 'e' * 64}})
+            self.assertEqual(purge.call_args_list, [mock.call(self.policy, policy_module.approve_agent(self.policy, previous))] * 2)
+        stop.assert_called_once()
+        self.assertNotEqual(container.inspect_container(server['container_name'])['Id'], observed['Id'])
+        self.assertEqual([call for call in self.docker.calls if call[0] == 'rm'], [('rm', '-f', observed['Id'])])
 
     def test_purging_the_server_keeps_the_socket_volume_while_its_client_mounts_it(self):
         self.create('muse')

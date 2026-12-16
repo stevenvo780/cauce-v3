@@ -424,17 +424,16 @@ def recreate_extensions(policy: dict, previous: dict, desired: dict) -> None:
             or previous['_placement'].get('ownership') == 'shared':
         raise SafeFailure('extension recreation requires the same dedicated runtime identity')
     observed = inspect_container(previous['container_name'])
-    if observed is None:
-        return
-    try:
-        validate_container(policy, desired, observed)
-        return
-    except SafeFailure:
-        pass
-    stop_running_adapter(teardown_agent(policy, previous, observed), observed)
-    docker('rm', '-f', observed['Id'])
-    if inspect_container(previous['container_name']) is not None:
-        raise SafeFailure('previous container removal was not observed')
+    if observed is not None:
+        try:
+            validate_container(policy, desired, observed)
+            return
+        except SafeFailure:
+            pass
+        stop_running_adapter(teardown_agent(policy, previous, observed), observed)
+        docker('rm', '-f', observed['Id'])
+        if inspect_container(previous['container_name']) is not None:
+            raise SafeFailure('previous container removal was not observed')
     purge_sidecars(policy, previous)
     before, after = pairing(previous), pairing(desired)
     if before and before['server'] and not (after and after['server'] and after['volume'] == before['volume']):
