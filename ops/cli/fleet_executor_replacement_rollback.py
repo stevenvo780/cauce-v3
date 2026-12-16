@@ -137,7 +137,8 @@ def recreate_original(executor, entry: dict) -> None:
         if docker('ps', '-a', '-q', '--no-trunc', '--filter', 'id=' + pin['container_id']).strip():
             return
         # Only this operation's runtime step removes the original in place; anything else stays unverified.
-        if 'runtime' not in journal.get('attempted', []) or journal.get('runtime_launch_attempted') is not True:
+        if 'runtime' not in journal.get('attempted', []) or not any(journal.get(key) is True for key in
+                ('runtime_recreation_attempted', 'runtime_launch_attempted')):
             raise ValueError
         agent = approve_agent(executor.policy, previous)
         if agent['runtime_mode'] != 'container' or agent['_placement'].get('ownership') == 'shared' \
@@ -489,7 +490,7 @@ def preserve_container(executor, agent: dict, observed: dict, entry: dict) -> No
     stop_running_adapter(current, observed)
 
 
-UPDATE_EFFECTS = ('bootstrap_credentials', 'normal_credentials', 'runtime', 'runtime_launch_attempted',
+UPDATE_EFFECTS = ('bootstrap_credentials', 'normal_credentials', 'runtime', 'runtime_launch_attempted', 'runtime_recreation_attempted',
                   'compensation_credential_effects', 'revocation_complete', 'terminal_provision')
 REVOCATION_EFFECTS = ('central_revocations', 'compensated', 'revoked', 'legacy_authority_absence')
 

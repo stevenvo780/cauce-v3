@@ -19,6 +19,7 @@ import fleet_executor_runtime as runtime  # noqa: E402
 import fleet_executor_steps as steps  # noqa: E402
 import fleet_executor_update_resume as update_resume  # noqa: E402
 from fleet_executor_policy import SafeFailure  # noqa: E402
+from test_fleet_executor_rebind import FakeDocker, ReleaseFixture  # noqa: E402
 
 specification = importlib.util.spec_from_file_location('fleet_executor_cli', CLI / 'fleet-executor.py')
 assert specification is not None and specification.loader is not None
@@ -50,6 +51,7 @@ class UpdateResumePreflightTest(unittest.TestCase):
         self.patch(steps.Executor, 'close_previous_tui', side_effect=lambda *_args, **_options: None)
         self.patch(steps, 'scoped_agents', side_effect=lambda *_: [self.previous])
         self.patch(steps, 'approve_agent', side_effect=lambda _policy, row: row)
+        self.patch(update_resume, 'approve_agent', side_effect=lambda _policy, row: row)
         self.patch(container, 'inspect_container', side_effect=lambda _name: self.observed)
         self.patch(container, 'adapter_restart_state', return_value={'adapter_running': True})
         self.patch(container, 'identity_for', return_value={'container_id': 'a' * 64})
@@ -147,16 +149,106 @@ class UpdateResumePreflightTest(unittest.TestCase):
         self.policy['bundles']['codex']['shared_tui'] = True
         for field in ('runtime_key', 'container_name'):
             with self.subTest(moved=field):
-                self.assertIsNone(update_resume.proof_mode(self.policy, {**self.base, **launch, field: 'moved'}, [self.previous]))
-        self.assertIsNone(update_resume.proof_mode(self.policy, {**self.base, **launch}, [self.previous, self.previous]))
-        self.assertEqual(update_resume.proof_mode(self.policy, {**self.base, **launch}, [self.previous]), 'launch')
+                self.assertIsNone(update_resume.proof_mode(self.policy, {**self.base, **launch, field: 'moved'}, self.previous))
+        self.assertEqual(update_resume.proof_mode(self.policy, {**self.base, **launch}, self.previous), 'launch')
+
+    def test_update_without_one_original_placement_refuses_to_stop(self):
+        self.context['previous_agents'].append(self.previous)
+        with self.assertRaisesRegex(SafeFailure, 'update requires the original runtime placement'):
+            self.executor().stop()
+        self.assertEqual(self.events, [])
 
     def test_a_container_that_is_absent_or_stopped_is_left_to_the_runtime_step(self):
         for observed in (None, {'Id': 'a' * 64, 'State': {'Running': False}}):
             with self.subTest(observed=observed):
                 self.observed = observed
-                self.assertFalse(update_resume.assert_update_resumes(self.policy, self.desired, [self.previous], str(uuid.uuid4())))
+                self.assertFalse(update_resume.assert_update_resumes(self.policy, self.desired, self.previous, str(uuid.uuid4())))
         self.proof.assert_not_called()
+
+
+class SshExtensionUpdateTest(ReleaseFixture):
+    def setUp(self):
+        super().setUp()
+        self.policy['bundles']['codex']['shared_tui'] = True
+        self.policy['extensions_allowed'] = {'types': ['ssh'], 'mount_roots': [], 'networks': []}
+        self.previous = {**self.agent, 'primary_room_id': 'fixture-room',
+                         'extensions': [{'type': 'ssh', 'hosts': ['ubuntu@old.example.test']}]}
+        self.extensions = [{'type': 'ssh', 'hosts': ['ubuntu@new.example.test', 'git@code.example.test']}]
+        target = {'resource': 'agent', 'tenant_id': self.agent['tenant_id'], 'alias': self.agent['alias']}
+        placement = {key: self.agent[key] for key in ('host_id', 'container_name', 'runtime_user', 'systemd_user',
+                                                      'home_directory', 'state_directory')}
+        self.context = {'operation_id': str(uuid.uuid4()), 'fenced_targets': [target], 'previous_agents': [self.previous],
+                        'desired_memberships': [], 'request': {'kind': 'update', 'target': target,
+                            'parameters': {'placement': {**placement, 'mode': 'container'}, 'harness_id': 'codex',
+                                'runtime_key': self.agent['runtime_key'], 'primary_room_id': self.previous['primary_room_id'],
+                                'extensions': self.extensions}}}
+        self.docker = FakeDocker()
+        self.enterContext(mock.patch.object(container, 'checked_command', lambda command, **_options: self.docker(*command[1:])))
+        self.observed = container.create_container(self.policy, self.previous)
+        self.docker('start', self.observed['Id'])
+        self.docker.register_adapter(self.previous, self.docker.containers[self.name], self.policy['bundles']['codex']['digest'])
+        self.docker.live.add(self.name)
+        self.proof = self.enterContext(mock.patch.object(resume, 'resume_proof'))
+        self.executor = steps.Executor(self.policy, self.context)
+
+    def test_stop_uses_previous_ssh_hosts_and_runtime_starts_with_new_ones(self):
+        self.assertEqual(self.executor.stop(), {'stopped_verified': True})
+        self.assertNotIn(self.name, self.docker.live)
+        self.assertEqual(self.proof.call_args.args[1]['extensions'], self.extensions)
+
+        def start(policy, agent, *, operation_id):
+            container.ensure_container(policy, agent, operation_id=operation_id)
+            return {'runtime_digest': 'e' * 64}
+
+        with mock.patch.object(self.executor, 'generation'), mock.patch.object(steps, 'start', side_effect=start):
+            self.assertEqual(self.executor.runtime(), {'runtime_digest': 'e' * 64})
+        running = container.inspect_container(self.name)
+        self.assertNotEqual(running['Id'], self.observed['Id'])
+        self.assertTrue(running['State']['Running'])
+        self.assertEqual(running['Config']['Labels'][container.EXTENSIONS_LABEL], container.extensions_label(self.executor.agent()))
+
+    def test_stop_and_recreation_refuse_a_foreign_container_or_unexpected_extensions(self):
+        labels = self.docker.containers[self.name]['Config']['Labels']
+        for label, value, error in (
+                ('cauce.fleet.owner', 'foreign', 'container image or ownership labels differ'),
+                (container.EXTENSIONS_LABEL, '[{"hosts":["ubuntu@other.example.test"],"type":"ssh"}]',
+                 'container declared extensions differ')):
+            with self.subTest(label=label), mock.patch.dict(labels, {label: value}):
+                with self.assertRaisesRegex(SafeFailure, error):
+                    self.executor.stop()
+                with self.assertRaisesRegex(SafeFailure, error):
+                    container.recreate_extensions(self.policy, self.previous, self.executor.agent())
+        self.proof.assert_not_called()
+        self.assertEqual(container.inspect_container(self.name)['Id'], self.observed['Id'])
+        self.assertFalse(any(call[:2] == ('helper', 'stop') or call[0] == 'rm' for call in self.docker.calls))
+
+    def test_recreation_removes_only_the_container_that_passed_teardown(self):
+        owner = container.expected_labels(self.policy, {**self.previous, 'tenant_id': 'ForeignTenant'})
+        old_id = self.observed['Id']
+
+        def replace_after_stop(_agent, observed):
+            self.assertEqual(observed['Id'], old_id)
+            self.docker('rename', old_id, self.name + '-moved')
+            self.docker.add(self.name, owner, self.mounts(self.new), running=True)
+
+        with mock.patch.object(container, 'stop_running_adapter', side_effect=replace_after_stop), \
+                mock.patch.object(container, 'purge_sidecars') as purge:
+            with self.assertRaisesRegex(SafeFailure, 'previous container removal was not observed'):
+                container.recreate_extensions(self.policy, self.previous, self.executor.agent())
+        purge.assert_not_called()
+        self.assertEqual(container.inspect_container(self.name)['Config']['Labels'], owner)
+        self.assertEqual([call for call in self.docker.calls if call[0] == 'rm'], [('rm', '-f', old_id)])
+
+    def test_runtime_records_recreation_before_removing_the_previous_container(self):
+        self.executor.stop()
+        with mock.patch.object(self.executor, 'generation'), \
+                mock.patch.object(container, 'purge_sidecars', side_effect=SafeFailure('interrupted after removal')):
+            with self.assertRaisesRegex(SafeFailure, 'interrupted after removal'):
+                self.executor.perform('runtime')
+        self.assertIsNone(container.inspect_container(self.name))
+        interrupted = steps.Executor(self.policy, self.context)
+        self.assertIs(interrupted.journal['runtime_recreation_attempted'], True)
+        self.assertNotIn('runtime_launch_attempted', interrupted.journal)
 
 
 class UntouchedRestorationTest(unittest.TestCase):

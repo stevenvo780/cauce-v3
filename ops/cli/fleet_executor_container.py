@@ -431,15 +431,11 @@ def recreate_extensions(policy: dict, previous: dict, desired: dict) -> None:
         return
     except SafeFailure:
         pass
-    stop_container(policy, previous)
-    owned_volumes(policy, previous)
-    observed = inspect_container(previous['container_name'])
-    if observed is None:
-        return
+    stop_running_adapter(teardown_agent(policy, previous, observed), observed)
     docker('rm', '-f', observed['Id'])
-    purge_sidecars(policy, previous)
     if inspect_container(previous['container_name']) is not None:
         raise SafeFailure('previous container removal was not observed')
+    purge_sidecars(policy, previous)
     before, after = pairing(previous), pairing(desired)
     if before and before['server'] and not (after and after['server'] and after['volume'] == before['volume']):
         retire_fallback_volume(policy, previous)

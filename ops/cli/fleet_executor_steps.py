@@ -370,6 +370,8 @@ class Executor:
                 if previous[0].get('extensions', []) != agent.get('extensions', []) and previous[0].get('runtime_mode') == 'container' \
                         and agent['runtime_mode'] == 'container' and previous[0].get('container_name') == agent['container_name']:
                     from fleet_executor_container import recreate_extensions
+                    self.journal['runtime_recreation_attempted'] = True
+                    self.save()
                     recreate_extensions(self.policy, previous[0], agent)
         elif self.context['request']['kind'] == 'start' and 'runtime' not in self.journal:
             self.stop()
@@ -768,7 +770,8 @@ class Executor:
         journal = self.journal
         if any(step not in {'stop', 'artifacts'} for step in journal.get('attempted', [])) \
                 or any(name in journal for name in ('bootstrap_credentials', 'normal_credentials', 'runtime',
-                    'runtime_launch_attempted', 'compensation_credential_effects', 'revocation_complete', 'terminal_provision')) \
+                    'runtime_launch_attempted', 'runtime_recreation_attempted', 'compensation_credential_effects',
+                    'revocation_complete', 'terminal_provision')) \
                 or any(journal.get(name) for name in ('central_revocations', 'compensated', 'revoked', 'legacy_authority_absence')):
             raise SafeFailure('stop compensation found credential or runtime effects a stop never makes; inspect its journal')
         # revocation_verified: no credential issued by this operation remains, because a stop issues none.
@@ -780,6 +783,7 @@ class Executor:
         if request['kind'] != 'update' or placement_role(self.context) is not None or len(previous) != 1 \
                 or any(step not in {'prepare', 'stop'} for step in self.journal.get('attempted', [])) \
                 or any(name in self.journal for name in ('bootstrap_credentials', 'normal_credentials', 'runtime',
+                                                         'runtime_recreation_attempted',
                                                          'compensation_credential_effects', 'revocation_complete')) \
                 or any(self.journal.get(name) for name in ('central_revocations', 'compensated', 'revoked', 'legacy_authority_absence')):
             raise SafeFailure('runtime restoration requires an update before credential or runtime effects')

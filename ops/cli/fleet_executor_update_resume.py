@@ -6,24 +6,21 @@ UNACCREDITED = 'shared terminal has no accredited conversation to continue'
 SHARED_HARNESSES = frozenset({'codex', 'claude', 'grok', 'muse'})
 
 
-def proof_mode(policy: dict, agent: dict, previous: list[dict]) -> str | None:
+def proof_mode(policy: dict, agent: dict, previous: dict) -> str | None:
     """`resume` when the update keeps the selection, `launch` when it changes model, effort or account of the same harness.
 
     A harness change starts the conversation tree of another provider: the runtime step is left to report it.
     """
     if agent.get('harness_id') not in SHARED_HARNESSES \
             or policy.get('bundles', {}).get(agent['harness_id'], {}).get('shared_tui') is not True \
-            or agent.get('runtime_mode') != 'container' or agent['_placement'].get('ownership') == 'shared':
+            or agent.get('runtime_mode') != 'container' or agent['_placement'].get('ownership') == 'shared' \
+            or any(previous.get(field) != agent.get(field) for field in ('tenant_id', 'alias', 'host_id', 'runtime_mode',
+                                                                        'harness_id', 'runtime_key', 'container_name')):
         return None
-    if agent.get('_require_shared_resume') is True:
-        return 'resume'
-    rows = [row for row in previous if row.get('tenant_id') == agent.get('tenant_id') and row.get('alias') == agent.get('alias')]
-    if len(rows) != 1 or any(rows[0].get(field) != agent.get(field) for field in ('harness_id', 'runtime_key', 'container_name')):
-        return None
-    return 'launch'
+    return 'resume' if agent.get('_require_shared_resume') is True else 'launch'
 
 
-def assert_update_resumes(policy: dict, agent: dict, previous: list[dict], operation_id: str) -> bool:
+def assert_update_resumes(policy: dict, agent: dict, previous: dict, operation_id: str) -> bool:
     """Before an update stops anything, the current SDK must accredit the shared terminal its new adapter will start."""
     mode = proof_mode(policy, agent, previous)
     if mode is None:
@@ -35,7 +32,7 @@ def assert_update_resumes(policy: dict, agent: dict, previous: list[dict], opera
     observed = inspect_container(agent['container_name'])
     if observed is None or not observed['State']['Running']:
         return False
-    current = validate_previous(policy, agent, observed)
+    current = validate_previous(policy, approve_agent(policy, previous), observed)
     uid, gid = user_identity(current, identity_for(current, observed))
     bundle = approved_bundle(policy, agent)
     try:
@@ -52,8 +49,11 @@ def preflight(executor) -> None:
     journal = executor.journal
     if journal.get('stopped') is True or journal.get('shared_resume_accredited') is True:
         return
+    previous = executor.context['previous_agents']
+    if len(previous) != 1:
+        raise SafeFailure('update requires the original runtime placement')
     try:
-        accredited = assert_update_resumes(executor.policy, executor.agent(), executor.context.get('previous_agents', []),
+        accredited = assert_update_resumes(executor.policy, executor.agent(), previous[0],
                                            executor.context['operation_id'])
     except SafeFailure as error:
         if str(error) == UNACCREDITED:

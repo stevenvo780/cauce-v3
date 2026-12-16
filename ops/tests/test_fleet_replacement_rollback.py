@@ -385,10 +385,13 @@ class InPlaceRecreationRollbackTest(unittest.TestCase):
         self.enterContext(mock.patch.object(rollback, 'restoration_inputs'))
         import fleet_executor_replacement as replacement
         self.replacement = replacement
+        self.configure_update([], [{'type': 'resources', 'pids': 512}])
+
+    def configure_update(self, previous_extensions, desired_extensions):
         self.agent = {'tenant_id': 'Tenant', 'alias': 'agent', 'runtime_key': 'runtime', 'host_id': 'host',
                       'runtime_mode': 'container', 'container_name': 'original', 'enabled': True, 'lifecycle_state': 'ready',
-                      'extensions': []}
-        self.desired = {**self.agent, 'extensions': [{'type': 'resources', 'pids': 512}]}
+                      'extensions': previous_extensions}
+        self.desired = {**self.agent, 'extensions': desired_extensions}
         self.context = {'operation_id': self.OPERATION, 'previous_agents': [self.agent],
             'request': {'kind': 'update', 'target': {'resource': 'agent', 'tenant_id': 'Tenant', 'alias': 'agent'},
                         'parameters': {'runtime_key': 'runtime', 'placement': {'mode': 'container', 'host_id': 'host',
@@ -444,7 +447,7 @@ class InPlaceRecreationRollbackTest(unittest.TestCase):
             self.containers.clear()
         def create(policy, agent, binds=None, operation_id=None, extra_labels=None):
             self.assertEqual(agent['_placement']['image'], self.IMAGE)
-            self.assertEqual(agent['extensions'], [])
+            self.assertEqual(agent['extensions'], self.value['previous_agents'][0]['extensions'])
             self.assertIsNone(operation_id)
             self.assertEqual(extra_labels, {rollback.RESTORED_LABEL: self.OPERATION})
             self.containers.append(self.rebuilt)
@@ -461,6 +464,29 @@ class InPlaceRecreationRollbackTest(unittest.TestCase):
         return {name: stack.enter_context(patch) for name, patch in values.items()}
 
     def test_production_journal_rebuilds_the_captured_original_and_completes_the_restoration(self):
+        self.assert_restoration()
+
+    def test_rollback_recreates_container_and_restarts_adapter_with_previous_ssh_hosts(self):
+        self.configure_update([{'type': 'ssh', 'hosts': ['ubuntu@old.example.test']}],
+                              [{'type': 'ssh', 'hosts': ['ubuntu@new.example.test', 'git@code.example.test']}])
+        self.assert_restoration()
+
+    def test_rollback_recreates_previous_ssh_hosts_if_interrupted_before_launch(self):
+        self.configure_update([{'type': 'ssh', 'hosts': ['ubuntu@old.example.test']}],
+                              [{'type': 'ssh', 'hosts': ['ubuntu@new.example.test']}])
+        self.containers.clear()
+        self.journal.pop('runtime_launch_attempted')
+        self.journal.pop('runtime')
+        self.journal.update(attempted=['stop', 'artifacts', 'credentials', 'runtime'], runtime_recreation_attempted=True)
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            mocks = self.patches(stack)
+            rollback.recreate_original(self.executor, self.entry)
+        mocks['discard'].assert_not_called()
+        mocks['create'].assert_called_once()
+        self.assertEqual(self.entry['phase'], 'recreated_original')
+
+    def assert_restoration(self):
         import contextlib
         result = {'checkpoint_sha256': 'b' * 64, 'authority_sha256': 'e' * 64,
                   'shared_authority_preserved': True, 'created_authority_revoked': True, 'revoked_credentials': []}
@@ -468,6 +494,7 @@ class InPlaceRecreationRollbackTest(unittest.TestCase):
             self.assertEqual(previous, self.agent)
             return self.approved, self.inspect(previous['container_name'])
         def restore(policy, agent, **options):
+            self.assertEqual(agent['extensions'], self.value['previous_agents'][0]['extensions'])
             self.assertEqual(options, {'was_running': True, 'bootstrap': False, 'operation_id': None, 'allow_refresh': False,
                                        'original_image': self.IMAGE})
             self.pins['9' * 64]['started_at'] = 'C'
