@@ -448,7 +448,7 @@ class TerminalLegacyUnitTest(unittest.TestCase):
                              agent={'runtime_key': 'physical'})
 
 
-class TerminalProvisionTest(unittest.TestCase):
+class TerminalProvisionFixture:
     @classmethod
     def setUpClass(cls):
         cls.ca_temporary = tempfile.TemporaryDirectory(prefix='cauce-terminal-ca-', dir='/var/tmp')
@@ -517,6 +517,8 @@ class TerminalProvisionTest(unittest.TestCase):
     def ensure(self):
         return provision.ensure_terminal(self.policy, self.context, self.agent, self.generation, self.journal, self.save)
 
+
+class TerminalProvisionTest(TerminalProvisionFixture, unittest.TestCase):
     def legacy_channel(self):
         work = directory(self.root, 'legacy-csr')
         request = provision.prepare_request(work, self.agent['runtime_key'], {}, self.save)

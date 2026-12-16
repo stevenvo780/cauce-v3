@@ -13,11 +13,31 @@ const Origin = Identity.omit({ company_id: true }).extend({ release_sha256: Hash
 type MaintenanceOrigin = z.infer<typeof Origin>;
 export type HostMaintenanceIdentity = z.infer<typeof Identity>;
 export type MaintenanceDeferReason = 'pending_deliveries' | 'provider_login' | 'composer_busy' | 'turn_active' | 'tui_unreadable' | 'preflight_unavailable';
-export const FLEET_MAINTENANCE_DEFERRED = `EXISTS (SELECT 1 FROM (SELECT metadata->'maintenance_deferred'->>'retry_at' AS retry_at
-  FROM fleet_operation_events WHERE operation_id=operation.id AND event='renewed'
-    AND metadata ? 'maintenance_deferred' ORDER BY id DESC LIMIT 1) deferred
-  WHERE deferred.retry_at::timestamptz>clock_timestamp())`;
-export const HOST_MAINTENANCE_BATCH_SIZE = 32;
+export const FLEET_MAINTENANCE_AUTH_TIMEOUT_MS = 30 * 60_000;
+export function fleetMaintenanceDeferred(alias: 'operation' | 'candidate'): string {
+  return `EXISTS (SELECT 1 FROM (SELECT metadata->'maintenance_deferred'->>'retry_at' AS retry_at
+    FROM fleet_operation_events WHERE operation_id=${alias}.id AND event='renewed'
+      AND metadata ? 'maintenance_deferred' ORDER BY id DESC LIMIT 1) deferred
+    WHERE deferred.retry_at::timestamptz>statement_timestamp())`;
+}
+export const FLEET_MAINTENANCE_DEFERRED = fleetMaintenanceDeferred('operation');
+function queuedOriginSql(alias: 'operation' | 'candidate'): string {
+  return `SELECT metadata FROM fleet_operation_events WHERE operation_id=${alias}.id AND event='queued' ORDER BY id LIMIT 1`;
+}
+function activeHostMaintenanceSql(company: string, host: string, eligible = 'true'): string {
+  return `FROM fleet_operations candidate JOIN LATERAL (${queuedOriginSql('candidate')}) origin ON true
+    WHERE candidate.company_id=${company} AND candidate.executor_host=${host} AND candidate.kind='update'
+      AND candidate.status IN ('queued','running','awaiting_auth','cancelling')
+      AND origin.metadata->>'actor_subject' LIKE 'host:%'
+      AND (candidate.worker_id IS NOT NULL OR candidate.status='awaiting_auth' OR (${eligible}))
+    ORDER BY (candidate.worker_id IS NOT NULL) DESC, (candidate.status='cancelling') DESC,
+      (candidate.desired_revision IS NOT NULL) DESC, candidate.created_at, candidate.id`;
+}
+export function fleetMaintenanceClaimAllowed(eligible: string): string {
+  return `(NOT EXISTS (
+    SELECT 1 FROM (${queuedOriginSql('operation')}) origin WHERE origin.metadata->>'actor_subject' LIKE 'host:%'
+  ) OR operation.id=(SELECT candidate.id ${activeHostMaintenanceSql('operation.company_id', 'operation.executor_host', eligible)} LIMIT 1))`;
+}
 export class MaintenanceDeferredError extends FleetOperationError {
   constructor(readonly reason: MaintenanceDeferReason) {
     super('conflict', `host maintenance deferred: ${reason}`);
@@ -160,6 +180,20 @@ export async function cancelStaleMaintenance(client: DatabaseClient, row: FleetO
   if (next) await recordFleetEvent(client, row.id, Number(next.version), 'cancelled', { maintenance_skipped: 'revision_changed' });
   return true;
 }
+export async function expireMaintenanceAuth(client: DatabaseClient, host: string, company: string | null, timeoutMs: number,
+  operationId: string | null = null): Promise<boolean> {
+  const { rows } = await client.query<{ id: string; version: string }>(`UPDATE fleet_operations operation
+    SET status='cancelling',cancel_requested=true,error=NULL,version=version+1,updated_at=clock_timestamp()
+    WHERE operation.executor_host=$1 AND ($2::text IS NULL OR operation.company_id=$2)
+      AND ($4::uuid IS NULL OR operation.id=$4)
+      AND operation.kind='update' AND operation.status='awaiting_auth' AND operation.worker_id IS NULL
+      AND EXISTS (SELECT 1 FROM (${queuedOriginSql('operation')}) origin WHERE origin.metadata->>'actor_subject' LIKE 'host:%')
+      AND (SELECT created_at FROM fleet_operation_events WHERE operation_id=operation.id AND event='awaiting_auth'
+        ORDER BY id DESC LIMIT 1)<=clock_timestamp()-$3::integer*interval '1 millisecond'
+    RETURNING id,version`, [host, company, timeoutMs, operationId]);
+  for (const row of rows) await recordFleetEvent(client, row.id, Number(row.version), 'cancel_requested', { reason: 'maintenance_auth_timeout' });
+  return rows.length > 0;
+}
 export async function preemptUnpreparedMaintenance(client: DatabaseClient, company: string, target: FleetTarget,
   actor: { tenant_id: string; alias: string; actor_subject: string; request_sha256: string }): Promise<void> {
   const rows = (await client.query<FleetOperationRow>(`SELECT operation.* FROM fleet_operations operation
@@ -198,6 +232,16 @@ export async function enqueueHostMaintenance(client: DatabaseClient, identity: H
   await assertIdentity(client, identity);
   if ((await client.query(`SELECT 1 FROM fleet_host_identities WHERE host_id=$1 AND company_id=$2 AND report ? 'reboot'`,
     [identity.host_id, identity.company_id])).rowCount) return { operations: [] };
+  const pending = (await client.query<FleetOperationRow & { metadata: Record<string, unknown> }>(
+    `SELECT candidate.*,origin.metadata ${activeHostMaintenanceSql('$1', '$2')} FOR UPDATE OF candidate`,
+    [identity.company_id, identity.host_id])).rows;
+  for (const active of pending) {
+    if (typeof active.metadata.actor_subject === 'string') active.actor_subject = active.metadata.actor_subject;
+    if (typeof active.metadata.acting_company === 'string') active.acting_company = active.metadata.acting_company;
+    loadMaintenanceOrigin(active, active.metadata);
+    if (active.status !== 'queued' || Number(active.expected_revision) === revision
+        || !await cancelStaleMaintenance(client, active)) return { operations: [publicFleetOperation(active)] };
+  }
   const targets = (await client.query<{ tenant_id: string; alias: string }>(`SELECT agent.tenant_id,agent.alias FROM agents agent
     JOIN tenants tenant ON tenant.id=agent.tenant_id WHERE tenant.company_id=$1 AND tenant.enabled AND tenant.retired_at IS NULL
       AND agent.host_id=$2 AND agent.runtime_mode='container' AND agent.enabled AND agent.lifecycle_state='ready' AND agent.model_id IS NOT NULL
@@ -206,26 +250,10 @@ export async function enqueueHostMaintenance(client: DatabaseClient, identity: H
       WHERE operation.target->>'resource'='agent' AND operation.target->>'tenant_id'=agent.tenant_id
         AND operation.target->>'alias'=agent.alias), '-infinity'::timestamptz),
       agent.tenant_id,agent.alias LIMIT 1024`, [identity.company_id, identity.host_id])).rows;
-  const operations: FleetOperation[] = [];
-  let created = 0;
   for (const target of targets) {
-    if (created >= HOST_MAINTENANCE_BATCH_SIZE) break;
     const targetIdentity = { resource: 'agent' as const, ...target };
-    const active = (await client.query<FleetOperationRow>(`SELECT * FROM fleet_operations WHERE target_key=$1
-      AND status NOT IN ('cancelled','succeeded') FOR UPDATE`, [sha256Hex(targetIdentity)])).rows[0];
-    if (active) {
-      const event = (await client.query<{ metadata: Record<string, unknown> }>(
-        `SELECT metadata FROM fleet_operation_events WHERE operation_id=$1 AND event='queued' ORDER BY id LIMIT 1`, [active.id])).rows[0];
-      if (event) {
-        if (typeof event.metadata.actor_subject === 'string') active.actor_subject = event.metadata.actor_subject;
-        if (typeof event.metadata.acting_company === 'string') active.acting_company = event.metadata.acting_company;
-        loadMaintenanceOrigin(active, event.metadata);
-      }
-      if (!isMaintenanceOperation(active)) continue;
-      if (active.status === 'queued' && active.desired_revision === null && active.worker_id === null
-          && Number(active.expected_revision) !== revision && active.steps.every(step => step.status === 'pending')) await cancelStaleMaintenance(client, active);
-      else { if (operations.length < HOST_MAINTENANCE_BATCH_SIZE) operations.push(publicFleetOperation(active)); continue; }
-    }
+    if ((await client.query(`SELECT 1 FROM fleet_operations WHERE target_key=$1
+      AND status NOT IN ('cancelled','succeeded') FOR UPDATE`, [sha256Hex(targetIdentity)])).rowCount) continue;
     let request: AgentRequest;
     try { request = await canonicalRequest(client, targetIdentity, revision, 'maintenance_pending'); }
     catch (error) { if (error instanceof FleetOperationError) continue; throw error; }
@@ -257,8 +285,7 @@ export async function enqueueHostMaintenance(client: DatabaseClient, identity: H
     await recordFleetEvent(client, row.id, Number(row.version), 'queued', { acting_company: identity.company_id, actor_subject: row.actor_subject,
       maintenance: { host_id: identity.host_id, enrollment_id: identity.enrollment_id, key_fingerprint: identity.key_fingerprint,
         release_sha256: releaseSha256, parameters_sha256: parametersHash } });
-    if (operations.length === HOST_MAINTENANCE_BATCH_SIZE) operations.pop();
-    operations.push(publicFleetOperation(row)); created++;
+    return { operations: [publicFleetOperation(row)] };
   }
-  return { operations };
+  return { operations: [] };
 }

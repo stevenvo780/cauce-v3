@@ -4,8 +4,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { FleetOperationSchema, type FleetCapability, type FleetOperationRequest } from '@cauce/protocol';
-import { applyMigrations, createPool, lockFleetRevision, type DatabasePool, type FleetOperationClaim, type RegisteredCompany } from '@cauce/store';
+import { FleetOperationSchema, type FleetCapability, type FleetEvidence, type FleetOperationRequest, type FleetStepName } from '@cauce/protocol';
+import { applyMigrations, createPool, FleetOperationsRepository, lockFleetRevision, withTransaction,
+  type DatabasePool, type FleetOperationClaim, type RegisteredCompany } from '@cauce/store';
 import { preparePostgresSuite } from '../../../../packages/store/test/postgres-suite.js';
 import { esBaseDePruebas, provisionTestLogin, startTestCaseDatabase, startTestDatabase, TEST_RUNTIME_LOGIN,
   type EmptyTestDatabase, type TestDatabase } from '../../../../tests/helpers/postgres.js';
@@ -210,6 +211,47 @@ describe('mixed legacy and signed host lifecycle transport', () => {
     const failed = await controller.fail(claim, { code: 'STEP_FAILED', retryable: true });
     expect(FleetOperationSchema.parse(await repository.resume(north.hub.id, 'owner', failed.id, failed.version, subject())).status).toBe('queued');
     expect((await pool.query<{ executor_host: string }>('SELECT executor_host FROM fleet_operations WHERE id=$1', [failed.id])).rows[0]?.executor_host).toBe('controller');
+  });
+  it('commits expiration before rejecting a console resume', async () => {
+    const capabilities = channelCapabilities();
+    expect((await channelPost(app, host, { ...capabilities,
+      templates: capabilities.templates.map(template => ({ ...template, systemd_user: 'stev' })) })).statusCode).toBe(200);
+    await durable(north, host.host_id);
+    await pool.query(`UPDATE agents SET enabled=true,lifecycle_state='ready',model_id='gpt-5'
+      WHERE tenant_id=$1 AND alias='worker'`, [north.hub.id]);
+    const queued = await channelPost(app, host, { resource: 'host_maintenance', action: 'reconcile', release_sha256: 'a'.repeat(64) });
+    expect(queued.statusCode).toBe(200);
+    const worker = new FleetOperationsRepository(pool);
+    const claim = await worker.claim('timeout-worker', host.host_id);
+    if (!claim) throw new Error('maintenance claim absent');
+    await worker.prepare(claim);
+    const effects: [FleetStepName, FleetEvidence][] = [
+      ['stop', { stopped_verified: true }], ['artifacts', { artifact_sha256: 'a'.repeat(64) }],
+      ['credentials', { certificate_fingerprint: 'b'.repeat(64) }], ['runtime', { runtime_digest: 'c'.repeat(64) }],
+    ];
+    for (const [step, evidence] of effects) {
+      await worker.startStep(claim, step);
+      await worker.completeStep(claim, step, evidence);
+    }
+    await worker.startStep(claim, 'authenticate');
+    const waiting = await worker.awaitAuth(claim);
+    const admin = current?.adminPool;
+    if (!admin) throw new Error('admin test pool absent');
+    await withTransaction(admin, async client => {
+      await client.query('ALTER TABLE fleet_operation_events DISABLE TRIGGER fleet_events_history');
+      await client.query(`UPDATE fleet_operation_events SET created_at=clock_timestamp()-interval '31 minutes'
+        WHERE operation_id=$1 AND event='awaiting_auth'`, [waiting.id]);
+      await client.query('ALTER TABLE fleet_operation_events ENABLE TRIGGER fleet_events_history');
+    });
+    const repository = await binding();
+    const resumed = repository.resume(north.hub.id, 'owner', waiting.id, waiting.version, subject());
+    await expect(resumed).rejects.toMatchObject({ code: 'conflict' });
+    await expect(resumed).rejects.toThrow(/authentication.*expired/u);
+    expect((await pool.query(`SELECT status,cancel_requested FROM fleet_operations WHERE id=$1`, [waiting.id])).rows)
+      .toEqual([{ status: 'cancelling', cancel_requested: true }]);
+    expect((await pool.query(`SELECT event,metadata FROM fleet_operation_events
+      WHERE operation_id=$1 AND event IN ('cancel_requested','resumed')`, [waiting.id])).rows)
+      .toEqual([{ event: 'cancel_requested', metadata: { reason: 'maintenance_auth_timeout' } }]);
   });
 });
 
