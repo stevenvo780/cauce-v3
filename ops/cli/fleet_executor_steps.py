@@ -172,7 +172,8 @@ class Executor:
             stop(self.policy, row)
 
     def previous_runtime_started(self) -> bool:
-        return 'runtime' in self.journal or self.journal.get('runtime_launch_attempted') is True
+        return 'runtime' in self.journal or any(self.journal.get(key) is True for key in
+                                               ('runtime_launch_attempted', 'runtime_recreation_attempted'))
 
     def close_previous_tui(self, row: dict, *, capture: bool) -> None:
         kind = self.context['request']['kind']
@@ -369,10 +370,12 @@ class Executor:
                 self.close_previous_tui(previous[0], capture=True)
                 if previous[0].get('extensions', []) != agent.get('extensions', []) and previous[0].get('runtime_mode') == 'container' \
                         and agent['runtime_mode'] == 'container' and previous[0].get('container_name') == agent['container_name']:
-                    from fleet_executor_container import recreate_extensions
                     self.journal['runtime_recreation_attempted'] = True
                     self.save()
-                    recreate_extensions(self.policy, previous[0], agent)
+            if self.journal.get('runtime_recreation_attempted') is True \
+                    and self.journal.get('runtime_launch_attempted') is not True and 'runtime' not in self.journal:
+                from fleet_executor_container import recreate_extensions
+                recreate_extensions(self.policy, previous[0], agent)
         elif self.context['request']['kind'] == 'start' and 'runtime' not in self.journal:
             self.stop()
         if self.context['request']['kind'] == 'update':
@@ -386,7 +389,7 @@ class Executor:
 
     def stop(self):
         if self.context['request']['kind'] == 'update' and self.previous_runtime_started():
-            raise SafeFailure('previous runtime stop cannot run after destination startup')
+            raise SafeFailure('previous runtime stop cannot run after destination startup or a recreation attempt')
         from fleet_executor_replacement import capture_update
         capture_update(self)
         rows = scoped_agents(self.policy, self.context)
@@ -411,7 +414,7 @@ class Executor:
 
     def revoke(self):
         if self.context['request']['kind'] == 'update' and self.previous_runtime_started():
-            raise SafeFailure('previous runtime revocation cannot run after destination startup')
+            raise SafeFailure('previous runtime revocation cannot run after destination startup or a recreation attempt')
         if self.journal.get('stopped') is not True:
             raise SafeFailure('revocation requires observed stop')
         rows = scoped_agents(self.policy, self.context)

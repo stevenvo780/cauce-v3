@@ -162,7 +162,7 @@ class CanonicalTuiStepTest(unittest.TestCase):
         self.assertFalse(self.current.journal['canonical_tui_stops']['owned-runtime']['complete'])
 
     def test_previous_phase_replays_cannot_stop_the_destination_adapter(self):
-        for field in ('runtime', 'runtime_launch_attempted'):
+        for field in ('runtime', 'runtime_launch_attempted', 'runtime_recreation_attempted'):
             for action in ('stop', 'revoke'):
                 with self.subTest(field=field, action=action):
                     self.context['operation_id'] = str(uuid.uuid4())
