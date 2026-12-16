@@ -13,9 +13,11 @@ def proof_mode(policy: dict, agent: dict, previous: dict) -> str | None:
     """
     if agent.get('harness_id') not in SHARED_HARNESSES \
             or policy.get('bundles', {}).get(agent['harness_id'], {}).get('shared_tui') is not True \
-            or agent.get('runtime_mode') != 'container' or agent['_placement'].get('ownership') == 'shared' \
-            or any(previous.get(field) != agent.get(field) for field in ('tenant_id', 'alias', 'host_id', 'runtime_mode',
-                                                                        'harness_id', 'runtime_key', 'container_name')):
+            or agent.get('runtime_mode') != 'container' or agent['_placement'].get('ownership') == 'shared':
+        return None
+    previous = approve_agent(policy, previous)
+    if any(previous.get(field) != agent.get(field) for field in ('tenant_id', 'alias', 'host_id', 'runtime_mode',
+                                                                 'harness_id', 'runtime_key', 'container_name')):
         return None
     return 'resume' if agent.get('_require_shared_resume') is True else 'launch'
 

@@ -18,7 +18,7 @@ import fleet_executor_resume as resume  # noqa: E402
 import fleet_executor_runtime as runtime  # noqa: E402
 import fleet_executor_steps as steps  # noqa: E402
 import fleet_executor_update_resume as update_resume  # noqa: E402
-from fleet_executor_policy import SafeFailure  # noqa: E402
+from fleet_executor_policy import SafeFailure, approve_agent  # noqa: E402
 from test_fleet_executor_rebind import FakeDocker, ReleaseFixture  # noqa: E402
 
 specification = importlib.util.spec_from_file_location('fleet_executor_cli', CLI / 'fleet-executor.py')
@@ -33,13 +33,16 @@ class UpdateResumePreflightTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         state = pathlib.Path(temporary.name) / 'state'
         state.mkdir(mode=0o700)
-        self.policy = {'roots': {'state': str(state)}, 'bundles': {'codex': {'shared_tui': True}}}
+        self.policy = {'roots': {'state': str(state)}, 'host_id': 'owned-host',
+            'bundles': {'codex': {'shared_tui': True}}, 'containers': {'owned-container': {
+                'image': 'sha256:' + 'b' * 64, 'runtime_user': 'cauce', 'systemd_user': 'stev',
+                'home_directory': '/home/cauce', 'state_root': '/home/cauce/.cauce'}}}
         self.previous = {'tenant_id': 'OwnedTenant', 'alias': 'owned', 'runtime_key': 'owned-runtime',
             'harness_id': 'codex', 'runtime_mode': 'container', 'host_id': 'owned-host',
             'container_name': 'owned-container', 'runtime_user': 'cauce', 'home_directory': '/home/cauce',
             'state_directory': '/home/cauce/.cauce/owned-runtime', 'model_id': 'gpt-5.5',
             'reasoning_effort': 'medium', 'extensions': []}
-        self.base = {**copy.deepcopy(self.previous), '_require_shared_resume': True, '_placement': {'image': 'sha256:' + 'b' * 64}}
+        self.base = {**approve_agent(self.policy, self.previous), '_require_shared_resume': True}
         self.desired = copy.deepcopy(self.base)
         self.context = {'operation_id': str(uuid.uuid4()), 'request': {'kind': 'update',
             'target': {'resource': 'agent', 'tenant_id': 'OwnedTenant', 'alias': 'owned'},
@@ -50,8 +53,6 @@ class UpdateResumePreflightTest(unittest.TestCase):
         self.patch(steps, 'stop', side_effect=lambda *_: self.events.append('adapter_stop'))
         self.patch(steps.Executor, 'close_previous_tui', side_effect=lambda *_args, **_options: None)
         self.patch(steps, 'scoped_agents', side_effect=lambda *_: [self.previous])
-        self.patch(steps, 'approve_agent', side_effect=lambda _policy, row: row)
-        self.patch(update_resume, 'approve_agent', side_effect=lambda _policy, row: row)
         self.patch(container, 'inspect_container', side_effect=lambda _name: self.observed)
         self.patch(container, 'adapter_restart_state', return_value={'adapter_running': True})
         self.patch(container, 'identity_for', return_value={'container_id': 'a' * 64})
@@ -73,6 +74,16 @@ class UpdateResumePreflightTest(unittest.TestCase):
         executor = steps.Executor(self.policy, self.context)
         executor.agent = mock.Mock(side_effect=lambda: self.desired)
         return executor
+
+    def test_proof_mode_approves_the_raw_previous_agent_from_the_context(self):
+        previous = self.executor().context['previous_agents'][0]
+        self.assertNotIn('_placement', previous)
+        self.assertIsNone(previous.get('systemd_user'))
+        self.assertEqual(self.base['systemd_user'], self.policy['containers']['owned-container']['systemd_user'])
+        for changes, expected in (({}, 'resume'), ({'model_id': 'gpt-6', '_require_shared_resume': False}, 'launch')):
+            with self.subTest(mode=expected), mock.patch.object(update_resume, 'approve_agent', wraps=approve_agent) as approve:
+                self.assertEqual(update_resume.proof_mode(self.policy, {**self.base, **changes}, previous), expected)
+                approve.assert_called_once_with(self.policy, previous)
 
     def test_an_update_that_must_resume_is_accredited_before_anything_stops(self):
         current = self.executor()
@@ -251,18 +262,17 @@ class SshExtensionUpdateTest(ReleaseFixture):
         self.assertNotIn('runtime_launch_attempted', interrupted.journal)
 
 
-class UntouchedRestorationTest(unittest.TestCase):
+class UntouchedRestorationTest(ReleaseFixture):
     def setUp(self):
-        self.agent = {'runtime_key': 'owned-runtime', 'container_name': 'owned-container'}
+        super().setUp()
         self.state = {'adapter_running': True, 'adapter_bootstrap': False, 'adapter_operation_id': str(uuid.uuid4()),
                       'adapter_bundle_digest': 'd' * 64}
-        self.journal = {'shared_resume_refused': True, 'previous_adapter_state': {'owned-runtime': dict(self.state)}}
-        self.executor = mock.Mock(policy={'host_id': 'owned-host'}, journal=self.journal)
+        self.journal = {'shared_resume_refused': True, 'previous_adapter_state': {self.agent['runtime_key']: dict(self.state)}}
+        self.executor = mock.Mock(policy=self.policy, journal=self.journal)
         self.observed = {'Id': 'a' * 64, 'State': {'Running': True}}
         self.current = dict(self.state)
         self.bundle = {'digest': 'd' * 64}
-        for target, name, options in ((update_resume, 'approve_agent', {'side_effect': lambda _policy, row: row}),
-                                      (container, 'inspect_container', {'side_effect': lambda _name: self.observed}),
+        for target, name, options in ((container, 'inspect_container', {'side_effect': lambda _name: self.observed}),
                                       (container, 'adapter_restart_state', {'side_effect': lambda *_: self.current}),
                                       (container, 'identity_for', {'return_value': {'container_id': 'a' * 64}}),
                                       (image, 'validate_previous', {'side_effect': lambda _policy, agent, _observed: agent}),
@@ -283,7 +293,7 @@ class UntouchedRestorationTest(unittest.TestCase):
     def test_anything_else_falls_back_to_the_ordinary_restoration(self):
         cases = {'not_refused': lambda: self.journal.pop('shared_resume_refused'),
                  'stopped': lambda: self.journal.update(stopped=True),
-                 'recorded_stopped': lambda: self.journal['previous_adapter_state']['owned-runtime'].update(adapter_running=False),
+                 'recorded_stopped': lambda: self.journal['previous_adapter_state'][self.agent['runtime_key']].update(adapter_running=False),
                  'another_process': lambda: self.current.update(adapter_operation_id=str(uuid.uuid4())),
                  'container_stopped': lambda: self.observed['State'].update(Running=False),
                  'proof_refused': lambda: setattr(self.proof, 'side_effect', SafeFailure('container process identity differs'))}
