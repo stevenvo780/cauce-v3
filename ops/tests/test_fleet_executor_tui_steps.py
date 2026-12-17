@@ -112,6 +112,26 @@ class CanonicalTuiStepTest(unittest.TestCase):
         self.current.stop()
         self.assertEqual(self.close.call_count, calls)
 
+    def test_harness_replacement_update_closes_the_tui_of_the_previous_agent(self):
+        import fleet_executor_replacement as replacement
+        import fleet_executor_retirement as retirement
+        self.previous.update(harness_id='muse', container_name='cauce-muse-operador', runtime_key='operador',
+                             state_directory='/home/cauce/.cauce/operador', model_id='muse-1', reasoning_effort='max')
+        self.desired = {**self.previous, 'harness_id': 'claude', 'container_name': 'cauce-claude-operador',
+                        'model_id': 'claude-opus-4-8', 'reasoning_effort': 'high'}
+        # The container change makes it a replacement: its retirement receipt is covered elsewhere.
+        with mock.patch.object(steps, 'scoped_agents', retirement.scoped_agents), \
+                mock.patch.object(retirement, 'approve_agent', side_effect=lambda _policy, row: row), \
+                mock.patch.object(replacement, 'capture_update') as captured:
+            self.current = self.executor('update')
+            self.assertEqual(self.current.stop(), {'stopped_verified': True})
+        captured.assert_called_once_with(self.current)
+        for call in (self.observe.call_args, self.close.call_args):
+            row = call.args[1]
+            self.assertEqual((row['harness_id'], row['container_name'], row['model_id']),
+                             ('muse', 'cauce-muse-operador', 'muse-1'))
+        self.assertTrue(self.current.journal['canonical_tui_stops']['operador']['complete'])
+
     def test_previous_tui_uses_the_current_operation_account_authority(self):
         account = {'id': 'owned-account', 'provider': 'codex', 'external_account_id': 'owned-fixture',
             'payer_tenant_id': 'OwnedTenant', 'shared_with_pool': False, 'enabled': True}

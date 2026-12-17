@@ -262,6 +262,72 @@ class CanonicalTuiShutdownTest(unittest.TestCase):
         self.assertTrue(self.exists())
 
 
+    def muse_update_requests(self):
+        """The previous Muse agent and the desired Claude agent of a harness-changing update, as the
+        executor turns them into helper requests (same runtime key, different container)."""
+        binaries = self.state / 'bin'
+        binaries.mkdir(mode=0o700)
+        native, bridge, claude = binaries / 'muse', binaries / 'muse-cauce', binaries / 'claude'
+        shutil.copy2('/usr/bin/sleep', native)
+        for path in (bridge, claude):
+            path.write_text('#!/bin/sh\nexit 0\n')
+            path.chmod(0o700)
+        pin = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in (native, bridge, claude)}
+        environments = {
+            'muse': {'CAUCE_HARNESS_COMMAND': str(bridge), 'CAUCE_HARNESS_COMMAND_SHA256': pin[bridge],
+                     'CAUCE_HARNESS_COMMAND_FILES': json.dumps({str(native): pin[native], str(bridge): pin[bridge]}),
+                     'CAUCE_MUSE_CLI_COMMAND': str(native), 'CAUCE_MUSE_CLI_SHA256': pin[native]},
+            'claude': {'CAUCE_HARNESS_COMMAND': str(claude), 'CAUCE_HARNESS_COMMAND_SHA256': pin[claude],
+                       'CAUCE_HARNESS_COMMAND_FILES': json.dumps({str(claude): pin[claude]})}}
+        base = {'tenant_id': 'Canary', 'alias': 'operador', 'runtime_key': 'owned', 'runtime_mode': 'container',
+            'state_directory': str(self.state), '_placement': {'python': sys.executable}}
+        previous = {**base, 'harness_id': 'muse', 'container_name': 'cauce-muse-owned'}
+        desired = {**base, 'harness_id': 'claude', 'container_name': 'cauce-claude-owned'}
+        observed = {'Id': 'a' * 64}
+
+        def request(agent, action='observe', witness=None):
+            with mock.patch.object(container, 'teardown_agent', side_effect=lambda _policy, row, _observed: row), \
+                    mock.patch.object(container, 'identity_for', return_value={}), \
+                    mock.patch.object(container, 'user_identity', return_value=(str(os.geteuid()), str(os.getegid()))), \
+                    mock.patch.object(container, 'provider_environment',
+                                      side_effect=lambda _policy, row: environments[row['harness_id']]):
+                _argv, payload = transport.helper_request({}, agent, observed, action, witness)
+            return json.loads(payload)['request']
+        return native, bridge, previous, desired, request
+
+    def start_tui(self, command: str, harness: str):
+        self.names.add('owned')
+        subprocess.run(['/usr/bin/tmux', '-S', str(self.socket), '-f', '/dev/null', 'new-session', '-d',
+            '-s', 'cauce-owned', '-n', 'agente', '-c', str(self.workspace),
+            'bash', '-lc', 'exec env MUSE_NO_AUTO_UPDATE=1 ' + command + ' 120'], capture_output=True, check=True, timeout=2)
+        self.tmux('set-option', '-t', 'cauce-owned', '@cauce_alias', 'owned')
+        self.tmux('set-option', '-t', 'cauce-owned', '@cauce_harness', harness)
+
+    def test_harness_update_stops_the_live_muse_tui_through_its_previous_native_cli(self):
+        native, bridge, previous, desired, request = self.muse_update_requests()
+        self.start_tui(str(native), 'muse')
+        observe = request(previous)
+        self.assertEqual((observe['harness_id'], observe['command']), ('muse', str(native)))
+        # The bridge of headless Muse turns never runs in the TUI pane: validating against it was the bug.
+        with self.assertRaisesRegex(SafeFailure, 'command differs from its approved provider'):
+            tui.perform({**observe, 'command': str(bridge), 'command_sha256': hashlib.sha256(bridge.read_bytes()).hexdigest()})
+        with self.assertRaisesRegex(SafeFailure, 'pane identity differs'):
+            tui.perform(request(desired))
+        witness = tui.perform(observe)
+        self.assertIsNotNone(witness['pane'])
+        self.assertEqual(tui.perform(request(previous, 'close', witness)), {'canonical_tui_stopped': True})
+        self.assertFalse(self.exists())
+
+    def test_harness_update_preserves_a_tui_that_is_neither_the_previous_nor_the_desired_agent(self):
+        _native, _bridge, previous, desired, request = self.muse_update_requests()
+        self.start_tui('/usr/bin/sleep', 'muse')
+        with self.assertRaisesRegex(SafeFailure, 'command differs from its approved provider'):
+            tui.perform(request(previous))
+        with self.assertRaisesRegex(SafeFailure, 'pane identity differs'):
+            tui.perform(request(desired))
+        self.assertTrue(self.exists())
+
+
 class CanonicalTuiContainerContractTest(unittest.TestCase):
     def setUp(self):
         self.agent = {'tenant_id': 'Canary', 'alias': 'wire', 'runtime_key': 'physical', 'harness_id': 'codex',
@@ -307,6 +373,27 @@ class CanonicalTuiContainerContractTest(unittest.TestCase):
             result = subprocess.run(argv, input=payload + b' ', cwd=directory, capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'payload differs', result.stderr)
+
+    def test_muse_tui_request_names_the_pinned_native_cli_not_the_headless_bridge(self):
+        native, bridge = '/usr/local/bin/muse', '/opt/cauce/muse-cauce'
+        environment = {'CAUCE_HARNESS_COMMAND': bridge, 'CAUCE_HARNESS_COMMAND_SHA256': 'b' * 64,
+            'CAUCE_HARNESS_COMMAND_FILES': json.dumps({native: 'c' * 64, bridge: 'b' * 64}),
+            'CAUCE_MUSE_CLI_COMMAND': native, 'CAUCE_MUSE_CLI_SHA256': 'c' * 64}
+        self.assertEqual(transport.tui_command('muse', environment), (native, 'c' * 64))
+        self.assertEqual(transport.tui_command('claude', environment), (bridge, 'b' * 64))
+        legacy = {key: environment[key] for key in ('CAUCE_HARNESS_COMMAND', 'CAUCE_HARNESS_COMMAND_SHA256')}
+        self.assertEqual(transport.tui_command('muse', legacy), (bridge, 'b' * 64))
+        for broken in ({'CAUCE_MUSE_CLI_SHA256': 'd' * 64}, {'CAUCE_MUSE_CLI_COMMAND': '/unapproved/muse'},
+                       {'CAUCE_HARNESS_COMMAND_FILES': 'not-json'}, {'CAUCE_MUSE_CLI_COMMAND': None}):
+            with self.subTest(broken=broken), self.assertRaisesRegex(SafeFailure, 'native command'):
+                transport.tui_command('muse', {key: value for key, value in {**environment, **broken}.items()
+                                               if value is not None})
+        muse = {**self.agent, 'harness_id': 'muse'}
+        with mock.patch.object(container, 'teardown_agent', return_value=muse), \
+                mock.patch.object(container, 'provider_environment', return_value=environment):
+            _argv, payload = transport.helper_request({}, muse, self.observed, 'observe')
+        request = json.loads(payload)['request']
+        self.assertEqual((request['harness_id'], request['command'], request['command_sha256']), ('muse', native, 'c' * 64))
 
     def test_new_container_generation_is_preserved_without_launching_the_helper(self):
         with mock.patch.object(container, 'inspect_container', return_value=self.observed), \

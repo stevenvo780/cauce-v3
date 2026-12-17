@@ -80,16 +80,38 @@ def placement_fingerprint(agent: dict) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def tui_command(harness_id: str, environment: dict) -> tuple[str | None, str | None]:
+    """The executable the shared TUI pane runs, as the adapter launches it.
+
+    Mirrors sharedCommandPins (packages/adapter-sdk/src/shared-session/config.ts): for Muse,
+    CAUCE_HARNESS_COMMAND is the muse-cauce bridge of headless turns, while the TUI pane runs the
+    native CLI named by CAUCE_MUSE_CLI_COMMAND, pinned inside CAUCE_HARNESS_COMMAND_FILES."""
+    command, sha256 = environment.get('CAUCE_HARNESS_COMMAND'), environment.get('CAUCE_HARNESS_COMMAND_SHA256')
+    if harness_id != 'muse':
+        return command, sha256
+    native, native_sha256 = environment.get('CAUCE_MUSE_CLI_COMMAND'), environment.get('CAUCE_MUSE_CLI_SHA256')
+    if native is None and native_sha256 is None:
+        return command, sha256
+    try:
+        files = json.loads(environment.get('CAUCE_HARNESS_COMMAND_FILES') or 'null')
+    except ValueError:
+        files = None
+    if command is None or not isinstance(native, str) or not isinstance(native_sha256, str) \
+            or not isinstance(files, dict) or files.get(native) != native_sha256:
+        raise SafeFailure('Muse canonical TUI requires an approved native command and matching file pin')
+    return native, native_sha256
+
+
 def helper_request(policy: dict, agent: dict, observed: dict, action: str, witness: dict | None = None) -> tuple[list[str], bytes]:
     import fleet_executor_container as container
     previous = container.teardown_agent(policy, agent, observed)
     identity = container.identity_for(previous, observed)
     uid, gid = container.user_identity(previous, identity)
     environment = container.provider_environment(policy, previous)
+    command, command_sha256 = tui_command(previous['harness_id'], environment)
     request = {'runtime_key': previous['runtime_key'], 'harness_id': previous['harness_id'],
         'state_directory': previous['state_directory'], 'workspace': str(pathlib.Path(previous['state_directory']) / 'space/projects'),
-        'uid': int(uid), 'gid': int(gid), 'command': environment.get('CAUCE_HARNESS_COMMAND'),
-        'command_sha256': environment.get('CAUCE_HARNESS_COMMAND_SHA256'), 'action': action}
+        'uid': int(uid), 'gid': int(gid), 'command': command, 'command_sha256': command_sha256, 'action': action}
     if witness is not None:
         request['witness'] = witness
     arguments, payload = helper_program(previous['_placement']['python'], request)
