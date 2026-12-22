@@ -1,5 +1,11 @@
 # Consola web del operador
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 SPA React 19 + Vite destinada al operador del sistema. Se sirve en el mismo origen y consume exclusivamente las rutas `/v3/console/*` y `/v3/status` del gateway — no es un consumidor de entregas y no almacena estado duradero. La sesión se gestiona mediante la cookie `__Host-cauce_session`, emitida externamente; el navegador no guarda tokens ni identidad.
 
 Véase [arquitectura.md](arquitectura.md) para el contexto general del sistema.

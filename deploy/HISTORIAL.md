@@ -1,5 +1,11 @@
 # Historial de despliegues
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 Registro append-only. Una fila por intento de despliegue central mediante `deploy/deploy.sh` o un helper dirigido (la noche del 26-08 hubo 17 intentos que no dejaron ni una línea en ningún sitio — eso no se repite).
 
 | Fecha UTC | Commit | Runtime digest | Console digest | Resultado |

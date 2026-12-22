@@ -1,5 +1,11 @@
 # Contexto del repositorio para agentes
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 Cauce V3: bus de mensajería durable y multi-tenant entre agentes de IA en CLI (Claude Code, Codex, OpenClaw), con consola web de operador y puente Telegram. PostgreSQL es la única fuente durable; el gateway expone HTTP/WS; la entrega es *pull* — el adapter de cada agente reclama sus entregas con fencing (`claim_token`+`consumer_epoch`). El `dispatcher` no reparte nada: es el segador de reintentos.
 
 **El árbol de este repo ES material de producción.** Prometheus, OTel y postgres montan ficheros directamente desde aquí. `main` es la línea publicada, el último commit desplegado se consulta en `deploy/HISTORIAL.md` y `dev` es el carril de integración. No es un entorno de desarrollo aislado.

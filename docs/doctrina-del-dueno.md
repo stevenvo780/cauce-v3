@@ -1,5 +1,11 @@
 # Doctrina del dueño
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 La voz del dueño sobre cómo debe ser y funcionar Cauce V3, condensada de sus decisiones escritas en `ordenes/00-PROTOCOLO.md` y en `AGENTS.md`. No repite lo que el código ya expresa: es el criterio detrás de las reglas.
 
 ## 1. Principios de estructura

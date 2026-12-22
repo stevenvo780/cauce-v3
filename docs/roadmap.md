@@ -1,5 +1,11 @@
 # Roadmap — qué falta
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 Este documento no describe cómo funciona el sistema (eso es [arquitectura.md](arquitectura.md)) sino lo que le falta al **producto**, priorizado. Aquí no se afirma el estado de ninguna instalación: eso se acredita con las sondas y los censos de [operacion.md](operacion.md), nunca leyéndolo de un `.md`.
 
 ## 0. Siguiente versión: V4 multiempresa

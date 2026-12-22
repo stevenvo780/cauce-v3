@@ -1,5 +1,11 @@
 # Puente Telegram
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 Canal de integración bidireccional con la Bot API de Telegram. En la práctica es el canal de entrada de mayor volumen: la consola publica a mano y el puente ingresa todo lo que llega de un chat.
 
 Para contexto arquitectónico véase [arquitectura.md](arquitectura.md); para operación en producción véase [operacion.md](operacion.md).

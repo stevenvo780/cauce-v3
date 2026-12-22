@@ -1,5 +1,11 @@
 # La flota y sus participantes
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 > Snapshot del inventario de flota: consulta la consola y el inventario operativo autorizado para conocer la ubicación actual. Las direcciones de red pertenecen al inventario privado.
 
 La flota operativa y el rol de membresía por agente salen de `ops/flota.json`; `grupos.json` define las descripciones del grupo `hospital` para operador, teseo y perseo, no los roles de toda la flota. Este doc es el contexto que toda instancia debe tener.

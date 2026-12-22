@@ -1,5 +1,11 @@
 # Adapter SDK — el consumidor durable
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 El paquete `@cauce/adapter-sdk` conecta un agente CLI real (Claude Code, Codex, OpenClaw, etc.) al bus de Cauce mediante un WebSocket durable de larga vida y ejecución sobre la sesión tmux del harness. Ver [arquitectura.md](arquitectura.md) §2.3 y §3 para el contexto general.
 
 ## Transporte

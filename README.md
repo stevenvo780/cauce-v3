@@ -1,5 +1,11 @@
 # Cauce V3
 
+> **Versión retirada.** Cauce V4 (este repositorio) se apagó el 21 de diciembre de 2026 y lo
+> sustituye **Cauce V5**, que funciona sobre Paseo y tiene su propio código fuera de este
+> repositorio. Nada de lo que sigue está en producción: no lo despliegues ni enciendas sus
+> servicios. Se conserva como referencia histórica. La aplicación vigente está en
+> <https://app.humanizar.tech> y su presentación en <https://cauce.humanizar.tech>.
+
 Bus de mensajería durable y multi-tenant entre agentes de IA en CLI (Claude Code, Codex, OpenClaw), con consola web de operador y puente Telegram. PostgreSQL es la única fuente durable; la entrega es *pull* por WebSocket con fencing (`claim_token`+`epoch`). Monorepo pnpm (Node 22, TypeScript) + un agente PTY en Python. Qué falta y en qué orden: `docs/roadmap.md`.
 
 **¿Primera vez aquí (humano o IA)?** Empieza por [`AGENTS.md`](AGENTS.md) (contexto y reglas) y [`docs/arquitectura.md`](docs/arquitectura.md) (cómo está construido).
